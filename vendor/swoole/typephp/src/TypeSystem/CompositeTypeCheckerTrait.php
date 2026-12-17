@@ -11,6 +11,7 @@ use TypePhp\Type;
 
 use PhpParser\Node\Expr;
 use PhpParser\NodeAbstract;
+use TypePhp\Resolver\Reflection;
 
 trait CompositeTypeCheckerTrait
 {
@@ -170,23 +171,59 @@ trait CompositeTypeCheckerTrait
             return self::COMPOSITE_TYPE_UNKNOWN;
         }
 
-        return $this->isObjectClassStaticallyAssignableTo($class, $expected)
-            ? self::COMPOSITE_TYPE_MATCH
-            : self::COMPOSITE_TYPE_MISMATCH;
+        if ($this->isObjectClassStaticallyAssignableTo($class, $expected)) {
+            return self::COMPOSITE_TYPE_MATCH;
+        }
+        // A final class (including built-in final classes) or an explicit
+        // `new` expression pins the runtime type, so the relation is decided.
+        if ($this->isKnownConcreteObjectExpr($value, $class) || $this->isFinalRuntimeClass($class)) {
+            return self::COMPOSITE_TYPE_MISMATCH;
+        }
+
+        // Two unrelated classes cannot share a subclass under PHP's single
+        // inheritance, so that relation is a proven mismatch. A shared subtype
+        // may still exist when the expected class extends the declared one, or
+        // when either side is an interface a concrete class can implement.
+        if (!$this->isInterface($class) && !$this->isInterface($expected)) {
+            return $this->isObjectClassStaticallyAssignableTo($expected, $class)
+                ? self::COMPOSITE_TYPE_UNKNOWN
+                : self::COMPOSITE_TYPE_MISMATCH;
+        }
+        if ($this->isInterface($class) && $this->isFinalRuntimeClass($expected)) {
+            return $this->isObjectClassStaticallyAssignableTo($expected, $class)
+                ? self::COMPOSITE_TYPE_UNKNOWN
+                : self::COMPOSITE_TYPE_MISMATCH;
+        }
+
+        return self::COMPOSITE_TYPE_UNKNOWN;
+    }
+
+    protected function isFinalRuntimeClass(string $class): bool
+    {
+        // isFinalClass() only inspects project classes; built-in final classes
+        // such as Closure cannot gain subclasses either.
+        if ($this->isFinalClass($class)) {
+            return true;
+        }
+        return $this->isInternalClass($class)
+            && Reflection::getClass($class)?->isFinal() === true;
     }
 
     protected function isNullExpr(NodeAbstract $expr): bool
     {
+        if ($expr instanceof Expr\ErrorSuppress) {
+            return $this->isNullExpr($expr->expr);
+        }
         return $expr instanceof Expr\ConstFetch
             && strcasecmp($this->parseIdentifier($expr->name), 'null') === 0;
     }
 
-    protected function staticTypeNameOfExpr(NodeAbstract $expr): string
+    protected function staticTypeNameOfExpr(NodeAbstract $expr, ?string $type = null): string
     {
         if ($this->isNullExpr($expr)) {
             return 'null';
         }
-        $type = $this->detectTypeOfExpr($expr);
+        $type = Type::getReferencedType($type ?? $this->detectTypeOfExpr($expr));
         return match ($type) {
             Type::INT => 'int',
             Type::FLOAT => 'float',
@@ -194,6 +231,11 @@ trait CompositeTypeCheckerTrait
             Type::STR => 'string',
             Type::ARRAY => 'array',
             Type::OBJECT => 'object',
+            Type::RESOURCE, Type::STREAM => 'resource',
+            Type::BIGINT => 'bigint',
+            Type::BIGFLOAT => 'bigfloat',
+            Type::DECIMAL => 'decimal',
+            Type::BOX => 'box',
             default => 'mixed',
         };
     }

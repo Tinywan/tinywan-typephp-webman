@@ -9,6 +9,7 @@
 namespace TypePhp\Parser;
 
 use TypePhp\Type;
+use TypePhp\Analysis\SsaFlags;
 
 use PhpParser\Node;
 use PhpParser\NodeAbstract;
@@ -56,7 +57,8 @@ trait TypeConversionTrait
             default => null,
         };
         if ($bigConversion !== null) {
-            return $bigConversion . '(' . $expr . ')';
+            // The Big* conversions return a php::Variant; unwrap it to the native scalar.
+            return 'php::toInt(' . $bigConversion . '(' . $expr . '))';
         }
         if (!$this->isClosedExpr($expr, 'php::toInt')) {
             return 'php::toInt(' . $expr . ')';
@@ -74,7 +76,8 @@ trait TypeConversionTrait
             default => null,
         };
         if ($bigConversion !== null) {
-            return $bigConversion . '(' . $expr . ')';
+            // The Big* conversions return a php::Variant; unwrap it to the native scalar.
+            return 'php::toFloat(' . $bigConversion . '(' . $expr . '))';
         }
         if (!$this->isClosedExpr($expr, 'php::toFloat')) {
             return 'php::toFloat(' . $expr . ')';
@@ -144,9 +147,6 @@ trait TypeConversionTrait
 
     protected function convertStringExpr(string $expr): string
     {
-        if (preg_match('/^get_str\(\d+\)$/', $expr) === 1) {
-            return $expr;
-        }
         if (!$this->isClosedExpr($expr, 'php::toString')) {
             return 'php::toString(' . $expr . ')';
         }
@@ -164,6 +164,80 @@ trait TypeConversionTrait
         }
 
         return $expr;
+    }
+
+    protected function convertNullableObjectExpr(string $expr, string $class = ''): string
+    {
+        $value = 'typephp_nullable_object_value';
+        return '([&](php::Var ' . $value . ') -> php::Object {'
+            . ' if (' . $value . '.isNull()) { return php::Object{' . $value . '}; }'
+            . ' return ' . $this->convertObjectExpr($value, $class) . ';'
+            . ' })(' . $expr . ')';
+    }
+
+    /** Prove non-null at compile time; an Object handle alone is not proof. */
+    protected function isObjectExpressionKnownNonNull(NodeAbstract $expr, array $visiting = []): bool
+    {
+        if ($expr instanceof Node\Expr\New_ || $expr instanceof Node\Expr\Cast\Object_) {
+            return true;
+        }
+        if ($expr instanceof Node\Expr\ErrorSuppress || $expr instanceof Node\Expr\Clone_) {
+            return $this->isObjectExpressionKnownNonNull($expr->expr, $visiting);
+        }
+        if ($expr instanceof Node\Expr\Variable && is_string($expr->name)) {
+            $name = $this->parseIdentifier($expr);
+            if ($name === 'this_') {
+                return true;
+            }
+            $ssa = $this->context->ssaBuilder;
+            if ($ssa === null || isset($visiting[$name])) {
+                return false;
+            }
+            $visiting[$name] = true;
+            $found = false;
+            foreach ($ssa->ssaVars as $variable) {
+                if ($variable->origName !== $expr->name) {
+                    continue;
+                }
+                $flags = $variable->flags;
+                if ($flags & (SsaFlags::REFERENCE | SsaFlags::ESCAPED | SsaFlags::KILLED | SsaFlags::UNDEFINED)) {
+                    return false;
+                }
+                if ($flags & SsaFlags::PHI) {
+                    continue;
+                }
+                $found = true;
+                if ($flags & SsaFlags::PARAM) {
+                    $nonNullParameter = false;
+                    foreach ($this->functionDef?->argInfoList ?? [] as $argument) {
+                        if ($argument->name === $name) {
+                            $nonNullParameter = $argument->type === Type::OBJECT && !$argument->nullable
+                                && !$argument->byRef && !$argument->variadic;
+                            break;
+                        }
+                    }
+                    if (!$nonNullParameter) {
+                        return false;
+                    }
+                } elseif (!$variable->definition instanceof Node\Stmt\Expression
+                    || !$variable->definition->expr instanceof Node\Expr\Assign
+                    || !$this->isObjectExpressionKnownNonNull($variable->definition->expr->expr, $visiting)) {
+                    return false;
+                }
+            }
+            return $found;
+        }
+        if ($expr instanceof Node\Expr\PropertyFetch || $expr instanceof Node\Expr\StaticPropertyFetch) {
+            $property = $this->getNativePropertyDef($expr);
+            return $property !== null && $property->type === Type::OBJECT && !$property->nullable;
+        }
+        if ($expr instanceof Node\Expr\FuncCall || $expr instanceof Node\Expr\MethodCall
+            || $expr instanceof Node\Expr\StaticCall) {
+            $function = $this->resolveCalledFunctionDef($expr);
+            return $function !== null && $function->returnType === Type::OBJECT
+                && !$function->returnNullable && !$this->typeNodeAllowsNull($function->returnTypeNode);
+        }
+        return false;
     }
 
     protected function convertArrayExpr(string $expr): string
@@ -184,7 +258,8 @@ trait TypeConversionTrait
             default => null,
         };
         if ($bigConversion !== null) {
-            return $bigConversion . '(' . $expr . ')';
+            // The Big* conversions return a php::Variant; unwrap it to the native scalar.
+            return 'php::toBool(' . $bigConversion . '(' . $expr . '))';
         }
         if (!$this->isClosedExpr($expr, 'php::toBool')) {
             return 'php::toBool(' . $expr . ')';
@@ -203,16 +278,25 @@ trait TypeConversionTrait
         return $this->convertBoolExpr($expr, $type);
     }
 
+    protected function bigNumberTypeOf(mixed $type): ?string
+    {
+        return in_array($type, [Type::BIGINT, Type::BIGFLOAT, Type::DECIMAL], true) ? $type : null;
+    }
+
     protected function convertExprType(string $expr, $leftType, $rightType): string
     {
+        // A BigInt/BigFloat/Decimal operand is a php::Box resource. The generic
+        // php::toFloat()/php::toInt() would read its resource handle, so the
+        // conversion must go through the high-precision type itself.
+        $bigType = $this->bigNumberTypeOf($rightType) ?? $this->bigNumberTypeOf($leftType) ?? '';
         if ($leftType === Type::FLOAT or $rightType === Type::FLOAT) {
-            return $this->convertFloatExpr($expr);
+            return $this->convertFloatExpr($expr, $bigType);
         }
         if ($leftType === Type::INT or $rightType === Type::INT) {
-            return $this->convertIntExpr($expr);
+            return $this->convertIntExpr($expr, $bigType);
         }
         if ($leftType === Type::BOOL or $rightType === Type::BOOL) {
-            return $this->convertBoolExpr($expr);
+            return $this->convertBoolExpr($expr, $bigType);
         }
 
         return $expr;
@@ -239,9 +323,12 @@ trait TypeConversionTrait
             && !($type === Type::INT && $this->varIntTypes);
     }
 
-    protected function convertExprFromType(string $type, string $expr): string
+    protected function convertExprFromType(string $type, string $expr, ?string $fromStorage = null): string
     {
         $type = Type::getReferencedType($type);
+        if ($fromStorage === $type && in_array($type, [Type::INT, Type::FLOAT, Type::BOOL, Type::STR, Type::ARRAY], true)) {
+            return $expr;
+        }
         if ($type === Type::FLOAT) {
             return $this->convertFloatExpr($expr);
         }
@@ -262,6 +349,21 @@ trait TypeConversionTrait
         }
 
         return $expr;
+    }
+
+    protected function getNativeCallResultStorageType(\TypePhp\Entity\FunctionDef $function): ?string
+    {
+        if ($function->returnsByRef) {
+            return Type::REF;
+        }
+        $class = $this->getNativeObjectReturnType($function);
+        if ($class !== null) {
+            return $class;
+        }
+        return in_array($function->returnType, [
+            Type::INT, Type::FLOAT, Type::BOOL, Type::STR, Type::ARRAY,
+            Type::OBJECT, Type::VAR, Type::VOID,
+        ], true) ? $function->returnType : null;
     }
 
     /**

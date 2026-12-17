@@ -196,7 +196,7 @@ trait TypeCheckGenerator
             $this->fatalError($typeNode, "Type '{$nameLower}' cannot be part of a composite type");
         }
 
-        if ($nameLower === 'mixed') {
+        if ($nameLower === 'mixed' || $nameLower === 'any') {
             return [];
         }
 
@@ -224,6 +224,12 @@ trait TypeCheckGenerator
             ? $typeNode->getAttribute(self::LATE_BOUND_TYPE_ATTRIBUTE, '')
             : '';
         $lateBound = is_string($lateBound) ? $lateBound : '';
+        // Closure storage analysis can precede declaration name lowering.
+        if ($lateBound === '' && $typeNode instanceof Node\Name) {
+            if (in_array($nameLower, ['self', 'parent', 'static'], true)) {
+                $lateBound = $nameLower;
+            }
+        }
         if ($lateBound === 'self') {
             $class = $this->getFullClassLikeName();
         } elseif ($lateBound === 'parent') {
@@ -365,6 +371,13 @@ trait TypeCheckGenerator
         if (empty($argInfo->typeCheck)) {
             return '';
         }
+        if ($argInfo->type === Type::OBJECT && $argInfo->nullable
+            && ($argInfo->declaredClass !== '' || $argInfo->class !== '')
+            && !$argInfo->variadic && !$argInfo->byRef) {
+            // Native calls and Zend wrappers validate dynamic inputs before
+            // entering the typed ABI. Rechecking every known Object is wasteful.
+            return '';
+        }
 
         $varName = $argInfo->name;
         if ($argInfo->variadic) {
@@ -393,6 +406,23 @@ trait TypeCheckGenerator
         $code .= $this->getIndent() . '}' . PHP_EOL;
 
         return $code;
+    }
+
+    /** Preserve a dynamic value until its object ABI family has been validated. */
+    protected function convertCompositeObjectArgument(
+        string $expr,
+        ArgInfo $argInfo,
+        string $callableName,
+        int $argIndex,
+    ): string {
+        $value = 'typephp_object_argument';
+        $parameter = $argInfo->phpName ?: $this->unescapeVarName($argInfo->name);
+        return '([&](php::Var ' . $value . ') -> php::Object {'
+            . ' if (UNEXPECTED(!(' . $value . '.isObject() || ' . $value . '.isNull()))) {'
+            . ' php::throwArgumentTypeError(' . $value . ', ' . $this->getLiteralString($callableName)
+            . ', ' . ($argIndex + 1) . ', ' . $this->getLiteralString($parameter)
+            . ', ' . $this->getLiteralString($argInfo->typeStr) . '); }'
+            . ' return php::Object(' . $value . '); })(' . $expr . ')';
     }
 
     protected function genUnionVariadicParamCheck(ArgInfo $argInfo, int $argIndex): string

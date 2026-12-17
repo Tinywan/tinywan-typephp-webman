@@ -19,10 +19,12 @@ trait ConstantExpressionTrait
 {
     protected function parseConstFetch(Expr\ConstFetch $expr, bool $scalar = false): string
     {
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, null);
         $pythonAttribute = $this->parsePythonModuleAttributeFetch($expr, $scalar);
         if ($pythonAttribute !== null) {
             return $pythonAttribute;
         }
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::VAR);
 
         if ($expr->name->getType() != 'Name' and !($expr->name instanceof Node\Name\FullyQualified)) {
             $this->unsupportedSyntax($expr);
@@ -33,9 +35,11 @@ trait ConstantExpressionTrait
             return self::VALUE_NULL;
         }
         if (strcasecmp($name, 'true') === 0) {
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
             return 'true';
         }
         if (strcasecmp($name, 'false') === 0) {
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
             return 'false';
         }
         if ($this->isNameExpr($expr->name)) {
@@ -58,12 +62,16 @@ trait ConstantExpressionTrait
             }
 
             if ($this->hasConstant($name)) {
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, $this->getConstantType($name));
                 return $this->getConstant($name);
             }
             if ($name === 'PHP_EOL') {
-                return '"' . $this->escapeString(PHP_EOL) . '"';
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::STR);
+                return $this->getLiteralString(PHP_EOL);
             }
             if ($this->isInternalScalarConstant($name)) {
+                $value = $this->internalConstants[$name];
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, $this->getTypeFromZendType(gettype($value)));
                 return $this->getInternalScalarConstantValue($name);
             }
             if ($this->isInternalConstant($name)) {
@@ -137,6 +145,7 @@ trait ConstantExpressionTrait
 
     protected function parseMagicConst(MagicConst $expr): string
     {
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, $expr instanceof MagicConst\Line ? Type::INT : Type::STR);
         $class = $this->classDef?->getNamespacedName(false)
             ?? (($this->namespace ? $this->namespace . '\\' : '') . $this->class);
         $function = $this->function;
@@ -145,23 +154,23 @@ trait ConstantExpressionTrait
         }
         switch ($expr->getType()) {
             case 'Scalar_MagicConst_Dir':
-                return '"' . $this->escapeString($this->dir) . '"';
+                return $this->getLiteralString($this->dir);
             case 'Scalar_MagicConst_File':
-                return '"' . $this->escapeString($this->file) . '"';
+                return $this->getLiteralString($this->file);
             case 'Scalar_MagicConst_Line':
                 return (string) $expr->getStartLine();
             case 'Scalar_MagicConst_Namespace':
-                return '"' . $this->escapeString($this->namespace) . '"';
+                return $this->getLiteralString($this->namespace);
             case 'Scalar_MagicConst_Property':
                 // Visitor normally folds this constant before property hooks
                 // are lowered to generated methods. Keep the fallback aligned
                 // with PHP, where it is an empty string outside a property.
-                return '""';
+                return 'php::empty_string';
             case 'Scalar_MagicConst_Function':
                 if ($this->context->closureMagicName !== null) {
-                    return '"' . $this->escapeString($this->context->closureMagicName) . '"';
+                    return $this->getLiteralString($this->context->closureMagicName);
                 }
-                return '"' . $this->escapeString($function) . '"';
+                return $this->getLiteralString($function);
             case 'Scalar_MagicConst_Class':
                 if (!$this->classDef) {
                     $this->fatalError($expr, 'The magic constant `__CLASS__` is not allowed in global scope');
@@ -169,23 +178,23 @@ trait ConstantExpressionTrait
                 if ($this->classDef->trait) {
                     return $this->getCalledClassExpr();
                 }
-                return '"' . $this->escapeString($class) . '"';
+                return $this->getLiteralString($class);
             case 'Scalar_MagicConst_Trait':
                 if ($this->methodDef?->traitOrigin !== '') {
-                    return '"' . $this->escapeString($this->methodDef->traitOrigin) . '"';
+                    return $this->getLiteralString($this->methodDef->traitOrigin);
                 }
                 if (!$this->classDef or !$this->classDef->trait) {
                     $this->fatalError($expr, 'The magic constant `__TRAIT__` is not allowed in global scope');
                 }
-                return '"' . $this->escapeString($class) . '"';
+                return $this->getLiteralString($class);
             case 'Scalar_MagicConst_Method':
                 if ($this->context->closureMagicName !== null) {
-                    return '"' . $this->escapeString($this->context->closureMagicName) . '"';
+                    return $this->getLiteralString($this->context->closureMagicName);
                 }
                 if ($this->methodDef === null) {
-                    return '"' . $this->escapeString($function) . '"';
+                    return $this->getLiteralString($function);
                 }
-                return '"' . $this->escapeString($class) . '::' . $this->escapeString($this->method) . '"';
+                return $this->getLiteralString($class . '::' . $this->method);
             default:
                 $this->unsupportedSyntax($expr);
                 break;
@@ -254,7 +263,7 @@ trait ConstantExpressionTrait
             return $value ? 'true' : 'false';
         }
         if (is_string($value)) {
-            return $this->genCharPtr($value, true);
+            return $this->getLiteralString($value);
         }
         $this->error('Unsupported constant type: ' . gettype($value));
     }

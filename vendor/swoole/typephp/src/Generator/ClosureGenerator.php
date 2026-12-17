@@ -95,16 +95,11 @@ trait ClosureGenerator
      */
     protected function parseNativeLocalClosureAssignment(Expr\Assign $assign): ?string
     {
-        if (!$this->isVarExpr($assign->var) || !is_string($assign->var->name)) {
+        $candidate = $this->context->getLocalClosureCandidate($assign);
+        if ($candidate === null) {
             return null;
         }
-
-        $sourceName = $assign->var->name;
         $name = $this->parseIdentifier($assign->var);
-        $candidate = $this->context->localClosureCandidates[$sourceName] ?? null;
-        if ($candidate === null || $candidate['assignment'] !== $assign) {
-            return null;
-        }
 
         $expr = $candidate['closure'];
         $uses = $expr instanceof Expr\ArrowFunction
@@ -113,6 +108,15 @@ trait ClosureGenerator
         $capturePlan = $this->buildNativeLocalClosureCapturePlan($uses);
         if ($capturePlan === null) {
             return null;
+        }
+        $writes = (new \TypePhp\Analysis\ObjectBindingAnalyzer())->analyze(
+            $expr instanceof Expr\ArrowFunction ? $expr->expr : $expr->stmts, true,
+        );
+        foreach ($capturePlan['bindings'] as $binding) {
+            if ($binding['type'] === Type::OBJECT && $binding['class'] === ''
+                && (isset($writes['*']) || isset($writes[$this->unescapeVarName($binding['name'])]))) {
+                return null;
+            }
         }
 
         // The local lambda no longer crosses a Zend boundary, but its declared
@@ -127,26 +131,17 @@ trait ClosureGenerator
         }
 
         $closureMagicName = $this->getClosureMagicName($expr);
-        $entryContext = $this->context;
-        $entryIndent = $this->indentLevel;
-        $entryInGeneratorBody = $this->inGeneratorBody;
         $parameters = [];
-        foreach ($expr->params as $param) {
-            $parameters[] = Type::VAR . ' ' . $this->parseIdentifier($param->var);
-        }
-
-        $code = 'auto ' . $name . ' = [' . implode(', ', $capturePlan['cpp']) . ']('
-            . implode(', ', $parameters) . ') mutable -> ' . Type::VAR . ' {' . PHP_EOL;
-
-        try {
-            $this->context = new FunctionContext();
+        $body = $this->withFunctionContext(new FunctionContext(), function () use ($expr, $closureMagicName, $capturePlan, &$parameters): string {
             $this->context->inClosure = true;
             $this->context->closureMagicName = $closureMagicName;
             $this->inGeneratorBody = false;
-            $this->indentLevel = $entryIndent + 1;
+            $this->indentLevel++;
 
             $body = $expr instanceof Expr\ArrowFunction ? $expr->expr : $expr->stmts;
             $this->prepareReferenceCaptureDegradations($body);
+            $this->prepareLiteralArrayShapes($body);
+            $this->prepareObjectBindingFacts($body);
 
             $returnType = $expr->returnType;
             $returnTypeName = $returnType instanceof Node\Identifier
@@ -163,59 +158,138 @@ trait ClosureGenerator
             $parameterChecks = '';
             foreach ($expr->params as $index => $param) {
                 $paramName = $this->parseIdentifier($param->var);
-                $this->addArgument($paramName, Type::VAR);
+                [$input, $initialization] = $this->prepareClosureParameterStorage($param, $index);
+                $parameters[] = Type::VAR . ' ' . $input;
                 if (CompileTimeAttribute::consume($param, 'Immutable')) {
-                    $this->context->immutableVars[$paramName] = true;
-                    if ($this->immutableTypeNodeMayBeObject($param->type)) {
-                        $this->context->immutableObjectVars[$paramName] = true;
-                    }
-                    if ($param->type !== null) {
-                        [, $parameterClass] = $this->resolveTypeDecl(
-                            $param->type,
-                            self::DECL_TYPE_OF_PARAM,
-                        );
-                        if ($parameterClass !== '') {
-                            $this->addObject($paramName, $parameterClass);
-                        }
-                    }
+                    $this->context->markImmutableBinding($paramName, $this->immutableTypeNodeMayBeObject($param->type));
                 }
-                $parameterChecks .= $this->genNativeLocalClosureParamTypeCheck($param, $paramName, $index);
+                $parameterChecks .= $initialization;
             }
 
             foreach ($capturePlan['bindings'] as $binding) {
+                if ($binding['typedArray'] !== null && isset($this->context->varTypeDegradations[$binding['name']])) {
+                    $this->fatalError($expr, 'Typed arrays cannot be captured by reference');
+                }
                 $this->addArgument($binding['name'], $binding['type']);
                 if ($binding['typedArray'] !== null) {
-                    $this->context->typedArrays[$binding['name']] = $binding['typedArray'];
+                    $this->context->registerTypedArrayContract($binding['name'], $binding['typedArray']);
                 }
                 if ($binding['class'] !== '') {
-                    $this->addObject($binding['name'], $binding['class']);
+                    $this->context->declareObjectClass($binding['name'], $binding['class']);
+                    if ($this->isFinalClass($binding['class'])) {
+                        $this->addObject($binding['name'], $binding['class']);
+                    }
                 }
                 if ($binding['immutable']) {
-                    $this->context->immutableVars[$binding['name']] = true;
-                    if ($binding['immutableObject']) {
-                        $this->context->immutableObjectVars[$binding['name']] = true;
-                    }
+                    $this->context->markImmutableBinding($binding['name'], $binding['immutableObject']);
                 }
             }
 
             $body = $this->genClosureBody($expr);
-            if ($this->context->needsUserCodeCallableScope) {
+            if ($this->context->needsUserCodeCallableScope()) {
                 $body = $this->genUserCodeCallableScopeGuard() . $body;
             }
-            $code .= $this->genScopeVarDecl() . $parameterChecks . $body;
+            $code = $this->genScopeVarDecl() . $parameterChecks . $body;
             if (!str_ends_with($code, PHP_EOL)) {
                 $code .= PHP_EOL;
             }
-            $code .= $this->getIndent(0) . '}';
-        } finally {
-            $this->context = $entryContext;
-            $this->indentLevel = $entryIndent;
-            $this->inGeneratorBody = $entryInGeneratorBody;
-        }
+            return $code;
+        });
 
-        $this->addLocalVar($name, Type::OBJECT);
-        $this->context->nativeLocalClosures[$name] = true;
-        return $code;
+        $this->context->registerNativeLocalClosure($name, $assign, $this->getClosureDeclaredStorage($expr->returnType));
+        return 'auto ' . $name . ' = [' . implode(', ', $capturePlan['cpp']) . ']('
+            . implode(', ', $parameters) . ') mutable -> ' . Type::VAR . ' {' . PHP_EOL
+            . $body . $this->getIndent() . '}';
+    }
+
+    /** @return array{type: string, class: string} */
+    private function getClosureDeclaredStorage(?NodeAbstract $type): array
+    {
+        if (($type instanceof UnionType || $type instanceof IntersectionType || $type instanceof NullableType)
+            && $this->isObjectOnlyTypeNode($type) && $this->getNullableObjectTypeNode($type) === null) {
+            return ['type' => Type::OBJECT, 'class' => ''];
+        }
+        if ($type === null || ($type instanceof Node\Identifier
+            && in_array(strtolower($type->name), ['void', 'never', 'mixed', 'any'], true))) {
+            return ['type' => Type::VAR, 'class' => ''];
+        }
+        $entries = $this->buildTypeCheckFromNode($type, true)['check'];
+        $class = '';
+        $storage = Type::VAR;
+        $nullable = false;
+        foreach ($entries as $entry) {
+            if ($entry['kind'] === 'isNull') {
+                $nullable = true;
+                continue;
+            }
+            if ($storage !== Type::VAR) {
+                return ['type' => Type::VAR, 'class' => ''];
+            }
+            $storage = match ($entry['kind']) {
+                'isInt' => Type::INT, 'isFloat' => Type::FLOAT, 'isBool' => Type::BOOL,
+                'isString' => Type::STR, 'isArray' => Type::ARRAY,
+                'isObject', 'instanceof' => Type::OBJECT,
+                default => Type::VAR,
+            };
+            if ($storage === Type::VAR) {
+                return ['type' => Type::VAR, 'class' => ''];
+            }
+            $class = $entry['class'] ?? '';
+        }
+        if ($nullable && $storage !== Type::OBJECT) {
+            return ['type' => Type::VAR, 'class' => ''];
+        }
+        return ['type' => $storage, 'class' => $class === 'static' ? '' : $class];
+    }
+
+    /** @return array{string, string} Raw ABI name and checked typed initialization. */
+    private function prepareClosureParameterStorage(Node\Param $param, int $index): array
+    {
+        $name = $this->parseIdentifier($param->var);
+        $storage = $this->getClosureDeclaredStorage($param->type);
+        $type = isset($this->context->varTypeDegradations[$name]) ? Type::VAR : $storage['type'];
+        if ($type === Type::OBJECT && $storage['class'] === ''
+            && $this->context->getObjectBindingWriteCount($name) > 0) {
+            $type = Type::VAR;
+        }
+        $input = $type === Type::VAR ? $name : $this->genTmpVarName();
+        $this->addArgument($name, $type);
+        $code = $this->genNativeLocalClosureParamTypeCheck($param, $input, $index);
+        if ($input !== $name) {
+            $value = $type === Type::OBJECT ? 'php::Object(' . $input . ')' : $this->convertExprFromType($type, $input);
+            $code .= $this->getIndent() . $type . ' ' . $name . ' = ' . $value . ';' . PHP_EOL;
+            // The typed value owns the original argument before user code runs.
+            $code .= $this->getIndent() . $input . '.unset();' . PHP_EOL;
+        }
+        if ($type === Type::OBJECT && $storage['class'] !== '') {
+            $this->context->declareObjectClass($name, $storage['class']);
+            if ($this->isFinalClass($storage['class'])) {
+                $this->addObject($name, $storage['class']);
+            }
+        }
+        return [$input, $code];
+    }
+
+    private function importCapturedClosureValue(FunctionContext $outer, string $name, string $value, bool $byRef): string
+    {
+        $type = Type::getReferencedType($outer->localVars[$name] ?? Type::VAR);
+        $class = $outer->declaredObjects[$name] ?? $outer->objects[$name] ?? $outer->stableObjects[$name] ?? '';
+        if ($byRef || isset($this->context->varTypeDegradations[$name])
+            || ($type === Type::OBJECT && $class === '' && $this->context->getObjectBindingWriteCount($name) > 0)
+            || !in_array($type, [Type::INT, Type::FLOAT, Type::BOOL, Type::STR, Type::ARRAY, Type::OBJECT], true)) {
+            $type = Type::VAR;
+        }
+        $this->addArgument($name, $type);
+        if ($type === Type::OBJECT) {
+            if ($class !== '') {
+                $this->context->declareObjectClass($name, $class);
+                if ($this->isFinalClass($class)) {
+                    $this->addObject($name, $class);
+                }
+            }
+        }
+        $converted = $type === Type::OBJECT ? 'php::Object(' . $value . ')' : $this->convertExprFromType($type, $value);
+        return $this->getIndent() . $type . ' ' . $name . ' = ' . $converted . ';' . PHP_EOL;
     }
 
     /**
@@ -276,7 +350,7 @@ trait ClosureGenerator
                 'class' => $valueType === Type::OBJECT ? $this->getDeclaredObjectType($name) : '',
                 'immutable' => isset($this->context->immutableVars[$name]),
                 'immutableObject' => isset($this->context->immutableObjectVars[$name]),
-                'typedArray' => $this->context->typedArrays[$name] ?? null,
+                'typedArray' => $this->context->getTypedArrayContract($name),
             ];
         }
         return ['cpp' => $cpp, 'bindings' => $bindings];
@@ -306,7 +380,7 @@ trait ClosureGenerator
 
     protected function parseNativeLocalClosureCall(Expr\FuncCall $expr, string $name): ?string
     {
-        if (!isset($this->context->nativeLocalClosures[$name])) {
+        if (!$this->context->isNativeLocalClosure($name)) {
             return null;
         }
 
@@ -337,7 +411,11 @@ trait ClosureGenerator
             }
             $arguments[] = $this->materializeCallArgValue($argument->value, $value);
         }
-        return $name . '(' . implode(', ', $arguments) . ')';
+        $call = $name . '(' . implode(', ', $arguments) . ')';
+        $storage = $this->context->getNativeLocalClosureResult($name);
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, $storage['type']);
+        return $storage['type'] === Type::OBJECT
+            ? 'php::Object(' . $call . ')' : $this->convertExprFromType($storage['type'], $call);
     }
 
     protected function isReturnStmtInLastLine(array $stmts): bool
@@ -376,17 +454,10 @@ trait ClosureGenerator
 
     protected function genClosure(Expr\ArrowFunction|Expr\Closure $expr, array $params, array $uses = []): string
     {
-        $entryContext = $this->context;
-        $entryIndent = $this->indentLevel;
-        $entryInGeneratorBody = $this->inGeneratorBody;
-
-        try {
-            return $this->doGenClosure($expr, $params, $uses);
-        } finally {
-            $this->context = $entryContext;
-            $this->indentLevel = $entryIndent;
-            $this->inGeneratorBody = $entryInGeneratorBody;
-        }
+        return $this->withFunctionContext(
+            $this->context,
+            fn() => $this->doGenClosure($expr, $params, $uses),
+        );
     }
 
     private function doGenClosure(Expr\ArrowFunction|Expr\Closure $expr, array $params, array $uses = []): string
@@ -455,7 +526,9 @@ trait ClosureGenerator
                     $param->type,
                     self::DECL_TYPE_OF_PARAM,
                 );
-                if ($paramClass !== '' || in_array($paramType, [
+                if ($paramClass !== '' || (!($param->type instanceof UnionType || $param->type instanceof IntersectionType
+                        || $param->type instanceof NullableType)
+                    && in_array($paramType, [
                     Type::OBJECT,
                     Type::STREAM,
                     Type::BOX,
@@ -463,7 +536,7 @@ trait ClosureGenerator
                     Type::STD_VECTOR,
                     Type::STD_MAP,
                     Type::STD_ORDERED_MAP,
-                ], true)) {
+                ], true))) {
                     $this->fatalError(
                         $param,
                         'References are only supported for int, string, float, bool, array, mixed, or union types',
@@ -482,128 +555,114 @@ trait ClosureGenerator
 
         $closureMagicName = $this->getClosureMagicName($expr);
         $oriContext = $this->context;
-        $this->context = new FunctionContext();
-
-        $this->context->inClosure = true;
-        $this->context->closureMagicName = $closureMagicName;
-        $body = $expr instanceof Expr\ArrowFunction ? $expr->expr : $expr->stmts;
-        $this->prepareReferenceCaptureDegradations($body);
-        if (!$isGenerator
-            && ($expr->returnType instanceof NullableType
-                || $expr->returnType instanceof UnionType
-                || $expr->returnType instanceof IntersectionType)) {
-            $returnTypeInfo = $this->buildTypeCheckFromNode($expr->returnType);
-            if (!empty($returnTypeInfo['check'])) {
-                $this->context->closureReturnTypeCheck = $returnTypeInfo['check'];
-                $this->context->closureReturnTypeStr = $returnTypeInfo['typeStr'];
-            }
-        }
-        $this->indentLevel++;
-
-        $requiredArgCount = 0;
-        foreach ($params as $param) {
-            if ($param->variadic || $param->default !== null) {
-                break;
-            }
-            $requiredArgCount++;
-        }
-
-        $hasVariadic = $params !== [] && $params[array_key_last($params)]->variadic;
-        $code .= $this->genParameterCountCheck($requiredArgCount, count($params), $hasVariadic);
-
-        foreach ($params as $i => $param) {
-            $var = $this->parseIdentifier($param->var);
-            $phpName = is_string($param->var->name) ? $param->var->name : $this->unescapeVarName($var);
-            if ($param->variadic) {
-                $code .= $this->getIndent() . Type::ARRAY . ' ' . $var . ';' . PHP_EOL;
-                $code .= $this->getIndent() . 'for (uint32_t i = ' . $i . '; i < php::getCallArgNum(); i++) {' . PHP_EOL;
-                $this->indentLevel++;
-                $code .= $this->getIndent() . $var . '.appendValue(php::getCallArg(i));' . PHP_EOL;
-                $this->indentLevel--;
-                $code .= $this->getIndent() . '}' . PHP_EOL;
-                $code .= $this->genExtraNamedVariadicArgs($var);
-                $this->addArgument($var, Type::ARRAY);
-                if (CompileTimeAttribute::consume($param, 'Immutable')) {
-                    $this->context->immutableVars[$var] = true;
+        $code .= $this->withFunctionContext(new FunctionContext(), function () use ($expr, $params, $uses, $isGenerator, $closureMagicName, $oriContext): string {
+            $code = '';
+            $this->context->inClosure = true;
+            $this->context->closureMagicName = $closureMagicName;
+            $body = $expr instanceof Expr\ArrowFunction ? $expr->expr : $expr->stmts;
+            $this->prepareReferenceCaptureDegradations($body);
+            $this->prepareLiteralArrayShapes($body);
+            $this->prepareObjectBindingFacts($body);
+            if (!$isGenerator && $expr->returnType !== null
+                && !($expr->returnType instanceof Node\Identifier
+                    && in_array(strtolower($expr->returnType->name), ['void', 'never'], true))) {
+                $returnTypeInfo = $this->buildTypeCheckFromNode($expr->returnType, true);
+                if (!empty($returnTypeInfo['check'])) {
+                    $this->context->closureReturnTypeCheck = $returnTypeInfo['check'];
+                    $this->context->closureReturnTypeStr = $returnTypeInfo['typeStr'];
                 }
-                $code .= $this->genClosureParamTypeCheck($param, $var, $phpName, $i, true);
-                continue;
             }
-            if ($param->byRef) {
-                $argExpr = $param->default === null
-                    ? 'php::getCallArgByRef(' . $i . ')'
-                    : 'php::getCallArgByRef(' . $i . ', php::newReference('
-                        . $this->parseParamDefaultValue($param->default) . '))';
-                $code .= $this->getIndent() . Type::REF . ' ' . $var . ' = ' . $argExpr . ';' . PHP_EOL;
-                $this->addArgument($var, Type::REF);
-            } else {
-                $argExpr = $param->default === null
-                    ? 'php::getCallArg(' . $i . ')'
-                    : 'php::getCallArg(' . $i . ', ' . $this->parseParamDefaultValue($param->default) . ')';
-                $code .= $this->getIndent() . 'auto ' . $var . ' = ' . $argExpr . ';' . PHP_EOL;
-                $this->addArgument($var, Type::VAR);
-            }
-            if (CompileTimeAttribute::consume($param, 'Immutable')) {
-                $this->context->immutableVars[$var] = true;
-                if ($this->immutableTypeNodeMayBeObject($param->type)) {
-                    $this->context->immutableObjectVars[$var] = true;
+            $this->indentLevel++;
+
+            $requiredArgCount = 0;
+            foreach ($params as $param) {
+                if ($param->variadic || $param->default !== null) {
+                    break;
                 }
-                if ($param->type !== null) {
-                    [, $parameterClass] = $this->resolveTypeDecl($param->type, self::DECL_TYPE_OF_PARAM);
-                    if ($parameterClass !== '') {
-                        $this->addObject($var, $parameterClass);
+                $requiredArgCount++;
+            }
+
+            $hasVariadic = $params !== [] && $params[array_key_last($params)]->variadic;
+            $code .= $this->genParameterCountCheck($requiredArgCount, count($params), $hasVariadic);
+
+            foreach ($params as $i => $param) {
+                $var = $this->parseIdentifier($param->var);
+                $phpName = is_string($param->var->name) ? $param->var->name : $this->unescapeVarName($var);
+                if ($param->variadic) {
+                    $code .= $this->getIndent() . Type::ARRAY . ' ' . $var . ';' . PHP_EOL;
+                    $code .= $this->getIndent() . 'for (uint32_t i = ' . $i . '; i < php::getCallArgNum(); i++) {' . PHP_EOL;
+                    $this->indentLevel++;
+                    $code .= $this->getIndent() . $var . '.appendValue(php::getCallArg(i));' . PHP_EOL;
+                    $this->indentLevel--;
+                    $code .= $this->getIndent() . '}' . PHP_EOL;
+                    $code .= $this->genExtraNamedVariadicArgs($var);
+                    $this->addArgument($var, Type::ARRAY);
+                    if (CompileTimeAttribute::consume($param, 'Immutable')) {
+                        $this->context->markImmutableBinding($var);
                     }
+                    $code .= $this->genClosureParamTypeCheck($param, $var, $phpName, $i, true);
+                    continue;
+                }
+                if ($param->byRef) {
+                    $argExpr = $param->default === null
+                        ? 'php::getCallArgByRef(' . $i . ')'
+                        : 'php::getCallArgByRef(' . $i . ', php::newReference('
+                            . $this->parseParamDefaultValue($param->default) . '))';
+                    $code .= $this->getIndent() . Type::REF . ' ' . $var . ' = ' . $argExpr . ';' . PHP_EOL;
+                    $this->addArgument($var, Type::REF);
+                } else {
+                    $argExpr = $param->default === null
+                        ? 'php::getCallArg(' . $i . ')'
+                        : 'php::getCallArg(' . $i . ', ' . $this->parseParamDefaultValue($param->default) . ')';
+                    [$input, $initialization] = $this->prepareClosureParameterStorage($param, $i);
+                    $code .= $this->getIndent() . 'auto ' . $input . ' = ' . $argExpr . ';' . PHP_EOL;
+                    $code .= $initialization;
+                }
+                if (CompileTimeAttribute::consume($param, 'Immutable')) {
+                    $this->context->markImmutableBinding($var, $this->immutableTypeNodeMayBeObject($param->type));
+                }
+                if ($param->byRef) {
+                    $code .= $this->genClosureParamTypeCheck($param, $var, $phpName, $i, false);
                 }
             }
-            $code .= $this->genClosureParamTypeCheck($param, $var, $phpName, $i, false);
-        }
 
-        foreach ($uses as $i => $useItem) {
-            $var = $this->parseIdentifier($useItem->var);
-            if (isset($oriContext->typedArrays[$var])) {
-                if ($useItem->byRef) {
-                    $this->fatalError($useItem, 'Typed arrays cannot be captured by reference');
+            foreach ($uses as $i => $useItem) {
+                $var = $this->parseIdentifier($useItem->var);
+                if ($oriContext->getTypedArrayContract($var) !== null) {
+                    if ($useItem->byRef || isset($this->context->varTypeDegradations[$var])) {
+                        $this->fatalError($useItem, 'Typed arrays cannot be captured by reference');
+                    }
+                    $code .= 'php::Array ' . $var . ' = php::toArray(vars_.get(' . $i . '));' . PHP_EOL;
+                    $this->addArgument($var, Type::ARRAY);
+                    $this->context->importTypedArrayContract($oriContext, $var);
+                } else {
+                    $code .= $this->importCapturedClosureValue($oriContext, $var, 'vars_.get(' . $i . ')', $useItem->byRef);
                 }
-                $code .= 'php::Array ' . $var . ' = php::toArray(vars_.get(' . $i . '));' . PHP_EOL;
-                $this->addArgument($var, Type::ARRAY);
-                $this->context->typedArrays[$var] = $oriContext->typedArrays[$var];
-            } else {
-                $code .= 'auto ' . $var . ' = vars_.get(' . $i . ');' . PHP_EOL;
-                $this->addArgument($var, Type::VAR);
+                $this->context->importImmutableBinding($oriContext, $var);
             }
-            if (isset($oriContext->immutableVars[$var])) {
-                $this->context->immutableVars[$var] = true;
-                if (isset($oriContext->immutableObjectVars[$var])) {
-                    $this->context->immutableObjectVars[$var] = true;
-                }
+
+            if ($this->methodDef && !$expr->static) {
+                $this->addArgument('this_', Type::OBJECT);
+                $this->context->importImmutableBinding($oriContext, 'this_', true);
             }
-        }
 
-        if ($this->methodDef && !$expr->static) {
-            $this->addArgument('this_', Type::OBJECT);
-            if (isset($oriContext->immutableVars['this_'])) {
-                $this->context->immutableVars['this_'] = true;
-                $this->context->immutableObjectVars['this_'] = true;
+            $body = $isGenerator
+                ? $this->genGeneratorClosureFactoryBody($expr, $params, $uses)
+                : $this->genClosureBody($expr);
+            if ($this->context->needsUserCodeCallableScope()) {
+                $body = $this->genUserCodeCallableScopeGuard() . $body;
             }
-        }
+            $code .= $this->genScopeVarDecl() . $body;
 
-        $body = $isGenerator
-            ? $this->genGeneratorClosureFactoryBody($expr, $params, $uses)
-            : $this->genClosureBody($expr);
-        if ($this->context->needsUserCodeCallableScope) {
-            $body = $this->genUserCodeCallableScopeGuard() . $body;
-        }
-        $code .= $this->genScopeVarDecl() . $body;
+            $this->indentLevel--;
+            $this->context->inClosure = false;
+            $code .= '};' . PHP_EOL;
+            return $code;
+        });
 
-        $this->indentLevel--;
-        $this->context->inClosure = false;
-        $code .= '};' . PHP_EOL;
-
-        // Capture expressions belong to the enclosing function. Restore its
-        // type table before validating references; the closure body registers
-        // every captured value as php::Var and must not hide a native outer
-        // variable that cannot legally acquire reference semantics.
-        $this->context = $oriContext;
+        // Capture expressions belong to the restored enclosing context. Its
+        // type table must validate references before importing captured values
+        // into the closure's independent type table.
         $useVars = [];
         if ($uses) {
             foreach ($uses as $useItem) {
@@ -614,10 +673,7 @@ trait ClosureGenerator
                 if ($useItem->byRef) {
                     // For a closure use clause, a by-reference capture may create
                     // the variable in place if it does not exist yet
-                    if (!isset($oriContext->localVars[$var])
-                        && !isset($oriContext->staticVars[$var])) {
-                        $oriContext->localVars[$var] = Type::REF;
-                    }
+                    $oriContext->registerReferenceCaptureLocal($var);
                     $useVars[] = $this->convertToRef($useItem->var);
                 } else {
                     $this->checkVarMustExist($useItem->var, $var);
@@ -626,7 +682,7 @@ trait ClosureGenerator
             }
         }
 
-        $this->context->beforeStmtLines[] = $code;
+        $this->addBeforeStmtLine($code);
 
         // Even a static closure inherits the outer called scope for late
         // static binding. It still cannot access $this because it was not
@@ -689,8 +745,6 @@ trait ClosureGenerator
         }
 
         $outerContext = $this->context;
-        $outerIndent = $this->indentLevel;
-        $outerInGeneratorBody = $this->inGeneratorBody;
         $callbackVar = $this->genTmpVarName();
 
         $code = $this->getIndent() . 'php::ClosureFn ' . $callbackVar . ' = []('
@@ -698,22 +752,37 @@ trait ClosureGenerator
             . Type::OBJECT . ' &this_, '
             . Type::ARGS . ' &vars_) -> ' . Type::VAR . ' {' . PHP_EOL;
 
-        $this->context = new FunctionContext();
-        $this->context->inClosure = true;
-        $this->context->closureMagicName = $outerContext->closureMagicName;
-        $this->inGeneratorBody = true;
-        $this->indentLevel++;
+        $code .= $this->withFunctionContext(new FunctionContext(), function () use ($expr, $capturedNames, $outerContext): string {
+            $code = '';
+            $this->context->inClosure = true;
+            $this->context->closureMagicName = $outerContext->closureMagicName;
+            $this->inGeneratorBody = true;
+            $this->indentLevel++;
 
-        $body = $expr instanceof Expr\ArrowFunction ? $expr->expr : $expr->stmts;
-        $this->prepareReferenceCaptureDegradations($body);
+            $body = $expr instanceof Expr\ArrowFunction ? $expr->expr : $expr->stmts;
+            $this->prepareReferenceCaptureDegradations($body);
+            $this->prepareLiteralArrayShapes($body);
+            $this->prepareObjectBindingFacts($body);
 
-        try {
             foreach ($capturedNames as $i => $capturedName) {
-                $code .= $this->getIndent() . Type::VAR . ' ' . $capturedName . ' = vars_.get(' . $i . ');' . PHP_EOL;
-                $this->addArgument($capturedName, Type::VAR);
+                if ($outerContext->getTypedArrayContract($capturedName) !== null) {
+                    if (isset($this->context->varTypeDegradations[$capturedName])) {
+                        $this->fatalError($expr, 'Typed arrays cannot be captured by reference');
+                    }
+                    $code .= $this->getIndent() . Type::ARRAY . ' ' . $capturedName . ' = php::toArray(vars_.get(' . $i . '));' . PHP_EOL;
+                    $this->addArgument($capturedName, Type::ARRAY);
+                    $this->context->importTypedArrayContract($outerContext, $capturedName);
+                } else {
+                    $rawType = $outerContext->localVars[$capturedName] ?? Type::VAR;
+                    $code .= $this->importCapturedClosureValue(
+                        $outerContext, $capturedName, 'vars_.get(' . $i . ')', Type::isAnyRefType($rawType),
+                    );
+                }
+                $this->context->importImmutableBinding($outerContext, $capturedName);
             }
             if ($this->methodDef) {
                 $this->addArgument('this_', Type::OBJECT);
+                $this->context->importImmutableBinding($outerContext, 'this_', true);
             }
 
             $this->indentLevel++;
@@ -734,7 +803,7 @@ trait ClosureGenerator
                     $body .= $this->getIndent() . 'return php::null;' . PHP_EOL;
                 }
             }
-            if ($this->context->needsUserCodeCallableScope) {
+            if ($this->context->needsUserCodeCallableScope()) {
                 $body = $this->genUserCodeCallableScopeGuard() . $body;
             }
             $this->indentLevel--;
@@ -745,11 +814,8 @@ trait ClosureGenerator
             $code .= $this->getIndent() . '} catch (zend_object *) {' . PHP_EOL;
             $code .= $this->getIndent() . '    return php::null;' . PHP_EOL;
             $code .= $this->getIndent() . '}' . PHP_EOL;
-        } finally {
-            $this->context = $outerContext;
-            $this->indentLevel = $outerIndent;
-            $this->inGeneratorBody = $outerInGeneratorBody;
-        }
+            return $code;
+        });
 
         $code .= $this->getIndent() . '};' . PHP_EOL;
         $args = $capturedArgs ? '{ ' . implode(', ', $capturedArgs) . ' }' : '{}';
@@ -781,8 +847,8 @@ trait ClosureGenerator
             );
         }
         $code = $this->parseExpr($expr->expr);
-        if ($this->context->beforeStmtLines) {
-            $beforeCode = implode(PHP_EOL, $this->context->beforeStmtLines);
+        if ($this->context->statements->hasBefore()) {
+            $beforeCode = implode(PHP_EOL, $this->context->statements->peekBefore());
         } else {
             $beforeCode = '';
         }

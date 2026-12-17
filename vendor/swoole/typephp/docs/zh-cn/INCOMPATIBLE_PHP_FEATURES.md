@@ -46,7 +46,7 @@
 - 已知签名的普通函数、普通方法和 native 直调支持引用参数及写回；不要把编译器内部跨 Trait 动态分派的限制误写成“TypePHP 不支持引用参数”。
 - 闭包和箭头函数支持固定引用参数。Closure 调用属于动态分派，调用方仍须通过 `std::ref()` / `toRef()` 显式标记引用参数；由 Zend 发起 callback 时则会自动使用编译器生成的 Closure arginfo。
 - 引用赋值不支持从复杂静态属性表达式建立引用。
-- 动态调用、闭包调用等编译期无法确定参数签名的调用，不能自动转换引用参数；需要显式使用 `std::ref()` 或等价关键词方法 `toRef()`。
+- 动态调用、闭包调用等编译期无法确定参数签名的调用，必须显式使用 `std::ref()` 或等价关键词方法 `toRef()`；变量方法名与可空变量方法名调用同样适用。这是已确认的语言设计约束，不推进运行时自动识别，见[强类型原生引用设计](TYPED_NATIVE_REFERENCE_DESIGN.md#已确认的引用参数规则2026-10-13)。
 - `std::ref()` / `toRef()` 只接受变量、数组元素或对象属性。
 - 固定 `int`、`float`、`bool`、`string`、`array` 局部变量支持受限的原生引用模型。
   `$alias =& $value` 这类函数顶层的一次性绑定会生成 C++ `T&`；静态可解析的 TypePHP
@@ -68,8 +68,8 @@
 
 ## 对象模型
 
-- `toInt()`、`toString()`、`toArray()` 等保留关键词方法先于普通对象方法解析；需要参数的同名业务方法不按普通对象方法语义调用。
-- `toAny()` 和 `toRef()` 是不可覆盖的 TypePHP 关键词方法，普通 class-like 声明不得定义同名方法（方法名按 PHP 规则大小写不敏感）。Native class 仅可显式定义返回 `mixed/any` 的 `toAny()` 转换方法，不提供隐式转换；Native class 不支持 `toRef()`。
+- `toInt()`、`toString()`、`toArray()` 等保留关键词方法先于普通对象方法解析；例外：由 TypePHP 编译的 class 若以与关键词完全一致的签名（public、非 static、无参数、返回类型完全一致且不可为 nullable）声明了 `toInt/toFloat/toString/toBool/toArray`，则调用该类自己的方法；其他签名一律编译报错。
+- `toAny()` 和 `toRef()` 是不可覆盖的 TypePHP 关键词方法，普通 class-like 声明不得定义同名方法；`toInt/toFloat/toString/toBool/toArray` 允许 class 自行实现，但签名必须与关键词完全一致（方法名按 PHP 规则大小写不敏感）。Native class 仅可显式定义返回 `mixed/any` 的 `toAny()` 转换方法，不提供隐式转换；Native class 不支持 `toRef()`。
 - 固定值类型属性未显式初始化时使用类型零值，不保留 ZendPHP 的完整 uninitialized 状态；因此 `??` 等依赖 uninitialized 状态的表达式可能不同。
 - 禁止子类用同名 `private` 属性隐藏父类私有属性；`public` / `protected` 同名声明视为同一个继承 property slot，仍须满足类型、可见性和 `readonly` 兼容性要求。
 - typed property 的动态写入路径仍执行 strict type check；右值类型在编译期无法确定时会保留运行时检查，而不会退化为 Zend 弱类型标量转换。
@@ -77,6 +77,13 @@
 
 ## 表达式与控制流
 
+- 静态类型明确为 `array` 时，PHP 不支持的算术、位运算及其复合赋值会在编译阶段报错，
+  包括 `array + int/float/bool/string/null/resource/object`、`array * array` 等。
+  `array + array` 与 `array += array` 使用 PHP 并集规则：保留原有键和顺序，重复键采用左侧值。
+- native `int`/`float` 的算术（运算符及 `div()`/`mod()` 等通用方法）使用 C++ 语义：
+  整数除零/取模零触发 SIGFPE，有符号溢出不会提升为 float，float 除零得到 `inf`/`nan`
+  而不是抛出 `DivisionByZeroError`。需要 PHP 语义时请使用 `var int` / `var float`。
+  `array + mixed` 等可能合法的组合仍在运行时检查；数组比较和逻辑运算不受此限制。
 - 动态维度写入使用 PHPX 的 array/object/string 抽象。当 key 表达式、
   `ArrayAccess` 回调或右值在读写阶段之间重新绑定 container/key 时，不承诺
   复刻 ZendVM 的全部行为。不支持的标量 container 会抛出稳定、统一的 PHPX
@@ -91,6 +98,27 @@
 - native 类型变量执行 `unset()` 不会产生标准 PHP 的变量删除语义。
 
 ## 运行时动态能力
+
+- `eval()`、`include`、`include_once`、`require` 和 `require_once` 仅支持执行独立 PHP 代码，不提供标准 PHP 的调用者上下文捕获语义。动态代码不能依赖 TypePHP 调用者的 `$this`、类或命名空间作用域、可见性权限、局部变量、参数、引用绑定、调用栈或其他 AOT 执行状态；不保证从动态代码反向访问或修改这些状态。
+- 编译器不向动态代码导出或同步局部变量及参数，不为其建立、保留或模拟 Zend 调用帧，也不会仅因方法含有上述构造就放弃 native call、去虚化或属性提升优化。偶然可见的 Zend 上下文不属于兼容性承诺。
+- 在 TypePHP 侧构造代码字符串或文件路径，以及接收动态代码的返回值，仍按普通表达式求值。独立代码可以使用自身定义的变量、函数和类以及可用的 PHP 内置能力；请通过显式返回值传递计算结果，不依赖共享 `$GLOBALS`、隐式变量导入或作用域传播。代码或路径表达式的副作用、动态代码的输出和异常仍保留正常求值顺序。
+- 此限制针对运行时源码执行，不取消普通动态调用、显式 callback 或 Zend 对象互操作所需的类型、引用、可见性和生命周期保护。
+- 静态代码与动态代码之间唯一推荐的互操作方式是：动态脚本返回 `static closure`，由 TypePHP 代码显式传参调用。脚本不能从 TypePHP 执行环境捕获变量，闭包也不能依赖调用者的 `$this`、词法作用域或调用栈；闭包可以使用自己的参数和动态脚本自身定义的数据。不要通过 `$GLOBALS`、调用者变量名、`self`、`parent`、`static` 或可见性上下文建立隐式通道。例如：
+
+  ```php
+  $operation = eval('return static function (int $value): int { return $value + 1; };');
+  echo $operation(41); // 42：显式传参
+
+  $operation = require __DIR__ . '/operation.php';
+  echo $operation(41);
+  ```
+
+  `operation.php` 的内容：
+
+  ```php
+  <?php
+  return static function (int $value): int { return $value + 1; };
+  ```
 
 - 普通 Zend 对象和动态类表达式支持运行时 `::class` 与 class constant lookup；Native Class 仍要求相关类目标能够在编译期确定。
 - `static::class` 在需要编译期常量类名的位置不支持。

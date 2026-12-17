@@ -27,23 +27,27 @@ trait ExceptionControlFlowTrait
             $this->fatalError($expr, 'Native objects cannot be thrown as Zend exceptions');
         }
         $type = $this->detectTypeOfExpr($expr->expr);
-        if ($this->isNewExpr($expr->expr)) {
-            $ex = $this->parseExpr($expr->expr);
-            return 'php::throwException(' . $ex . ')';
-        } elseif ($this->isVarExpr($expr->expr)) {
-            $ex = $this->parseIdentifier($expr->expr);
-            if ($type == Type::OBJECT) {
-                return 'php::throwException(' . $ex . ')';
-            }
-        } else {
-            $ex = $this->parseExpr($expr->expr);
-        }
         // A method call with a class return declaration is represented by a
         // php::Variant on the dynamic path, but it is still statically known
         // to be an object. Let throwValue() preserve that runtime value and
         // perform Zend's ordinary Throwable validation.
         if ($type !== Type::VAR && $type !== Type::OBJECT && $class === '') {
             $this->fatalError($expr, 'Can only throw objects');
+        }
+
+        [$ex, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr->expr);
+        $this->appendCapturedStmtLinesToContext($beforeStmts);
+        if ($afterStmts) {
+            // Evaluate and retain the exception before releasing its receiver
+            // or other operand temporaries. Cleanup after throw is unreachable.
+            $tmpVar = $this->addTmpVar(Type::VAR);
+            $this->addBeforeStmtLine($tmpVar . ' = ' . $ex . ';');
+            $this->appendCapturedStmtLinesToContext($afterStmts);
+            return 'php::throwValue(php::takeValue(' . $tmpVar . '))';
+        }
+        if ($this->isNewExpr($expr->expr)
+            || ($this->isVarExpr($expr->expr) && $type === Type::OBJECT)) {
+            return 'php::throwException(' . $ex . ')';
         }
         return 'php::throwValue(' . $ex . ')';
     }
@@ -79,16 +83,17 @@ trait ExceptionControlFlowTrait
         $this->addLocalVar($exVar, Type::VAR);
 
         $code .= ' catch (zend_object *_ex) {' . PHP_EOL;
-        $this->indentLevel++;
-        $code .= $this->getIndent() . $exVar . ' = php::catchException();' . PHP_EOL;
-        if ($catches) {
-            $catchMatched = $this->genTmpVarName();
-            $code .= $this->getIndent() . 'bool ' . $catchMatched . ' = false;' . PHP_EOL;
-            foreach ($catches as $catch) {
-                $code .= $this->parseCatch($catch, $exVar, $catchMatched, $finally?->stmts ?? []) . PHP_EOL;
+        $code .= $this->withIndentedBlock(function () use ($exVar, $catches, $finally): string {
+            $code = $this->getIndent() . $exVar . ' = php::catchException();' . PHP_EOL;
+            if ($catches) {
+                $catchMatched = $this->genTmpVarName();
+                $code .= $this->getIndent() . 'bool ' . $catchMatched . ' = false;' . PHP_EOL;
+                foreach ($catches as $catch) {
+                    $code .= $this->parseCatch($catch, $exVar, $catchMatched, $finally?->stmts ?? []) . PHP_EOL;
+                }
             }
-        }
-        $this->indentLevel--;
+            return $code;
+        });
         $code .= $this->getIndent() . '}' . PHP_EOL;
 
         if ($finally) {
@@ -99,9 +104,7 @@ trait ExceptionControlFlowTrait
             ? 'typephp_fiber_rethrow(' . $exVar . ');'
             : 'php::throwException(php::Object(' . $exVar . '));';
         $code .= 'if (' . $exVar . ') {' . PHP_EOL;
-        $this->indentLevel++;
-        $code .= $this->getIndent() . $rethrow . PHP_EOL;
-        $this->indentLevel--;
+        $code .= $this->withIndentedBlock(fn() => $this->getIndent() . $rethrow . PHP_EOL);
         $code .= $this->getIndent() . '}';
 
         return $code;
@@ -215,34 +218,31 @@ trait ExceptionControlFlowTrait
             if ($this->isNameExpr($type) or $this->isFullNameExpr($type)) {
                 $class = $this->getNamespacedClassName($this->parseIdentifier($type));
                 $ce = $this->getClassEntryPtr($class);
-                $conditions[] = Symbol::instanceOf() . '(' . $exVar . ', ' . $ce . ')';
+                $conditions[] = Symbol::instanceOf_() . '(' . $exVar . ', ' . $ce . ')';
             } else {
                 $this->fatalError($type, 'Unsupported catch type');
             }
         }
 
         $code .= '(' . implode(' || ', $conditions) . ')) {' . PHP_EOL;
-        $this->indentLevel++;
-        $code .= $this->getIndent() . $catchMatched . ' = true;' . PHP_EOL;
-        if ($var !== '') {
-            $code .= $this->getIndent() . $var . ' = ' . $exVar . ';' . PHP_EOL;
-        }
-        $code .= $this->getIndent() . "{$exVar} = php::null;" . PHP_EOL;
-        $stmts = $finallyStmts ? $this->injectFinallyBeforeReturn($catch->stmts, $finallyStmts) : $catch->stmts;
-        if ($finallyStmts) {
-            $code .= $this->getIndent() . 'try {' . PHP_EOL;
-            $this->indentLevel++;
-            $code .= $this->parseStmts($stmts);
-            $this->indentLevel--;
-            $code .= $this->getIndent() . '} catch(zend_object *_catch_throw_ex) {' . PHP_EOL;
-            $this->indentLevel++;
-            $code .= $this->getIndent() . "{$exVar} = php::catchException();" . PHP_EOL;
-            $this->indentLevel--;
-            $code .= $this->getIndent() . '}' . PHP_EOL;
-        } else {
-            $code .= $this->parseStmts($stmts);
-        }
-        $this->indentLevel--;
+        $code .= $this->withIndentedBlock(function () use ($catchMatched, $exVar, $var, $finallyStmts, $catch): string {
+            $code = $this->getIndent() . $catchMatched . ' = true;' . PHP_EOL;
+            if ($var !== '') {
+                $code .= $this->getIndent() . $var . ' = ' . $exVar . ';' . PHP_EOL;
+            }
+            $code .= $this->getIndent() . "{$exVar} = php::null;" . PHP_EOL;
+            $stmts = $finallyStmts ? $this->injectFinallyBeforeReturn($catch->stmts, $finallyStmts) : $catch->stmts;
+            if ($finallyStmts) {
+                $code .= $this->getIndent() . 'try {' . PHP_EOL;
+                $code .= $this->parseBlockStmts($stmts);
+                $code .= $this->getIndent() . '} catch(zend_object *_catch_throw_ex) {' . PHP_EOL;
+                $code .= $this->withIndentedBlock(fn() => $this->getIndent() . "{$exVar} = php::catchException();" . PHP_EOL);
+                $code .= $this->getIndent() . '}' . PHP_EOL;
+            } else {
+                $code .= $this->parseStmts($stmts);
+            }
+            return $code;
+        });
         $code .= $this->getIndent() . '}';
 
         return $code;

@@ -11,6 +11,7 @@ use TypePhp\Type;
 
 use PhpParser\Modifiers;
 use PhpParser\Node;
+use PhpParser\NodeAbstract;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\CallLike;
 use TypePhp\Exception\DynamicCall;
@@ -21,6 +22,9 @@ use TypePhp\Transform\PropertyHookLowering;
 
 trait MethodCallTrait
 {
+    /** Non-caching slot that still resolves runtime method names with PHP method-call semantics. */
+    protected const string UNCACHED_METHOD_CALL_SLOT = 'php::MethodCallCacheSlot::uncached()';
+
     private function parseParentPropertyHookCall(Expr\StaticCall $expr): ?string
     {
         if (!$expr->class instanceof Expr\StaticPropertyFetch
@@ -167,13 +171,14 @@ trait MethodCallTrait
     }
 
     /**
-     * A typed property declaration can describe call arguments without proving
-     * the receiver's concrete runtime class. Private methods are the one
-     * exception: a child may declare an unrelated public method with the same
-     * name and a different signature, so an inaccessible private declaration
-     * cannot be used as the runtime call's signature contract.
+     * A declared type (a property type or a method's return type) can describe
+     * call arguments without proving the receiver's concrete runtime class.
+     * Private methods are the one exception: a child may declare an unrelated
+     * public method with the same name and a different signature, so an
+     * inaccessible private declaration cannot be used as the runtime call's
+     * signature contract.
      */
-    protected function getTypedPropertyMethodSignatureClass(string $class, string $method): string
+    protected function getDeclaredMethodSignatureClass(string $class, string $method): string
     {
         if ($class === '' || $method === '') {
             return '';
@@ -209,11 +214,12 @@ trait MethodCallTrait
     }
 
     /**
-     * A final property class is exact enough for a native call only when its
+     * A declared receiver class is exact enough for a native call only when its
      * resolved method is accessible from the current lexical scope. An
-     * inaccessible method may instead dispatch to __call() at runtime.
+     * inaccessible method may instead dispatch to a subclass override or to
+     * __call() at runtime.
      */
-    protected function hasInaccessibleTypedPropertyMethod(string $class, string $method): bool
+    protected function hasInaccessibleDeclaredMethod(string $class, string $method): bool
     {
         if ($class === '' || $method === '' || !$this->hasClass($class)) {
             return false;
@@ -281,7 +287,7 @@ trait MethodCallTrait
         }
 
         // Case 4: Typed object whose class has no known subclasses
-        if ($object !== 'this_' && $this->hasClass($class)) {
+        if ($object !== 'this_' && $this->hasClass($class) && !$this->isBuildModeLib()) {
             $classLower = strtolower($class);
             if (!$this->hasSubClasses($classLower) && !$this->isInterface($class) && !$this->isAbstractClass($class)) {
                 return true;
@@ -300,6 +306,20 @@ trait MethodCallTrait
         return false;
     }
 
+    /**
+     * Materialize a non-variable receiver as an object temporary carrying its
+     * statically detected class, keeping PHP's evaluation order (receiver before
+     * arguments). Dispatching directly is still up to findNativeMethod().
+     */
+    protected function materializeUserObjectReceiver(Node\Expr $expr, string $class): string
+    {
+        [$receiver, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr);
+        $this->appendCapturedStmtLinesToContext($beforeStmts);
+        $object = $this->addObjectTmpVar($class);
+        $this->materializeStatementTemporary($object, $receiver, $afterStmts);
+        return $object;
+    }
+
     protected function findNativeMethod(CallLike $expr, string $object, string $method): string|false
     {
         $classDef = null;
@@ -312,7 +332,21 @@ trait MethodCallTrait
             if (isset($this->context->stableObjects[$object])) {
                 $class = $this->context->stableObjects[$object];
             }
+        } elseif (($class = $this->context->getRefinedObjectClass($object)) !== '') {
+            // instanceof proves an upper bound. Only an unoverridable method
+            // can bypass runtime dispatch through a non-final bound.
+            if (!$this->isFinalClass($class)
+                && !($this->getMethodFlags($class, $method) & (Modifiers::FINAL | Modifiers::PRIVATE))) {
+                return false;
+            }
         } else {
+            return false;
+        }
+
+        if ($this->hasInaccessibleDeclaredMethod($class, $method)) {
+            // The receiver's declared class may resolve to a subclass override
+            // or to __call() at runtime. A direct call cannot represent that,
+            // and the inaccessible declaration must not raise a compile error.
             return false;
         }
 
@@ -326,8 +360,9 @@ trait MethodCallTrait
 
         $fullMethodName = $this->getOverrideMethodName($class, $method);
 
-        // A subclass declares a method with the same name, so try to devirtualize
-        if ($this->isOverrideMethod($fullMethodName)) {
+        // Libraries may be extended by consumers outside this compilation.
+        // final/private methods and proven exact classes remain direct calls.
+        if ($this->isOverrideMethod($fullMethodName) || $this->isBuildModeLib()) {
             if (!$this->canDevirtualize($object, $class, $method)) {
                 return false;
             }
@@ -410,7 +445,7 @@ trait MethodCallTrait
 
         if ($this->getVarType($object) !== Type::OBJECT) {
             $tmpObject = $this->genTmpVarName();
-            $this->context->beforeStmtLines[] = Type::OBJECT . ' ' . $tmpObject . ' = ' . $object . ';';
+            $this->addBeforeStmtLine(Type::OBJECT . ' ' . $tmpObject . ' = ' . $object . ';');
             $object = $tmpObject;
         }
 
@@ -434,7 +469,7 @@ trait MethodCallTrait
     {
         if ($this->getVarType($object) != Type::OBJECT) {
             $tmpVar = $this->genTmpVarName();
-            $this->context->beforeStmtLines[] = Type::OBJECT . ' ' . $tmpVar . ' = ' . $object . ';';
+            $this->addBeforeStmtLine(Type::OBJECT . ' ' . $tmpVar . ' = ' . $object . ';');
             $object = $tmpVar;
         }
         if (count($args) === 0) {
@@ -606,6 +641,14 @@ trait MethodCallTrait
 
     protected function parseMethodCall(Expr\MethodCall $expr): string
     {
+        if ($this->isInstanceofKeywordCall($expr)) {
+            if ($this->containsNullsafeChain($expr->var)) {
+                return $this->parseNullsafeExpr($expr);
+            }
+            $code = $this->parseInstanceof($this->createInstanceofKeywordExpression($expr));
+            $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::BOOL);
+            return $code;
+        }
         $this->validateImmutableCall($expr);
         if ($this->containsNullsafeChain($expr->var)) {
             return $this->parseNullsafeExpr($expr);
@@ -618,10 +661,11 @@ trait MethodCallTrait
         $class = '';
         $materializedNativeReceiver = false;
         $materializedTypedPropertyReceiver = false;
+        $materializedUserReceiver = false;
         $typedPropertyReceiver = false;
         $typedPropertyFinalClass = '';
         // C++17 sequences a member-call receiver before its arguments, but
-        // lowering an argument may hoist captured beforeStmtLines ahead of the
+        // lowering an argument may hoist captured prelude statements ahead of the
         // whole call. Materialize an effectful receiver before parsing args.
         $receiverClass = !$this->isVarExpr($expr->var) ? $this->detectClassOfExpr($expr->var) : '';
         if ($this->isNativeObjectClass($receiverClass)) {
@@ -664,6 +708,17 @@ trait MethodCallTrait
                     $object = '(' . $object . ')';
                 }
             }
+        } elseif ($receiverClass !== ''
+            && $this->isNamedMethod($expr->name)
+            && ($this->hasClass($receiverClass) || $this->hasInterface($receiverClass))
+        ) {
+            // parseOrderedOperand() types call results as php::Var, dropping the
+            // receiver class this expression still proves. Keep it in an object
+            // temporary; devirtualization below decides if a direct call is safe.
+            // Interface types also stay available for guarded dispatch below.
+            $object = $this->materializeUserObjectReceiver($expr->var, $receiverClass);
+            $class = $receiverClass;
+            $materializedUserReceiver = true;
         } else {
             $object = empty($expr->args)
                 ? $this->parseIdentifier($expr->var)
@@ -731,6 +786,15 @@ trait MethodCallTrait
             }
         }
 
+        // A typed Object slot may hold null, and its declared class is not
+        // proof of the runtime subclass. Reuse the property receiver's safe
+        // signature/visibility fallback for these handles as well.
+        $typedObjectReceiver = $this->isVarExpr($expr->var)
+            && $object !== 'this_'
+            && $this->isTypedObject($object)
+            && !$this->isNativeObjectClass($class);
+        $typedPropertyReceiver = $typedPropertyReceiver || $typedObjectReceiver;
+
         $magicMethod = false;
         $method = $this->methodNameToStr($expr->name, literal: true);
         // Keep the statically named method available to every later branch.
@@ -754,13 +818,18 @@ trait MethodCallTrait
                 $typedPropertyLexicalPrivateClass = $scopeClass;
             }
         }
+        // The declared class of a receiver only bounds the runtime class, so an
+        // inaccessible method declaration must not decide the argument
+        // contract: the runtime object may be a subclass with a public override
+        // or may dispatch to __call().
+        $declaredSignatureClass = $this->getDeclaredMethodSignatureClass($class, $methodName);
         $typedPropertyHasInaccessibleMethod = $typedPropertyReceiver
             && $typedPropertyLexicalPrivateClass === ''
-            && $this->hasInaccessibleTypedPropertyMethod($class, $methodName);
+            && $this->hasInaccessibleDeclaredMethod($class, $methodName);
         $typedPropertySignatureClass = $typedPropertyReceiver
             ? ($typedPropertyLexicalPrivateClass !== ''
                 ? $typedPropertyLexicalPrivateClass
-                : $this->getTypedPropertyMethodSignatureClass($class, $methodName))
+                : $declaredSignatureClass)
             : $class;
         if ($typedPropertyFinalClass !== ''
             && $typedPropertyLexicalPrivateClass === ''
@@ -802,13 +871,24 @@ trait MethodCallTrait
                 if ($receiverClass === '' && !$this->isVarExpr($expr->var)) {
                     $receiverClass = $this->detectClassOfExpr($expr->var);
                 }
-                // A declared conversion method is called directly. Otherwise
-                // php::toArray() applies the PHP-compatible object-property
-                // fallback (and invokes a real toArray() method when present).
-                $useDeclaredToArray = $methodName === 'toArray'
+                // A class-declared keyword method (same signature as the
+                // keyword, enforced at declaration) takes precedence and is
+                // called as an ordinary method. Dynamic (mixed/object) receivers
+                // look the method up at runtime for objects only; every other
+                // value keeps the direct default conversion.
+                $useDeclaredMethod = isset(self::KEYWORD_METHOD_CUSTOMIZABLE[$methodName])
                     && $receiverClass !== ''
-                    && $this->objectTypeDeclaresMethod($receiverClass, $methodName);
-                if (!$useDeclaredToArray) {
+                    && $this->compiledTypeDeclaresMethod($receiverClass, $methodName);
+                if (!$useDeclaredMethod) {
+                    $dynamicFn = [
+                        'toInt' => 'typephp_keyword_to_int',
+                        'toFloat' => 'typephp_keyword_to_float',
+                        'toString' => 'typephp_keyword_to_string',
+                        'toBool' => 'typephp_keyword_to_bool',
+                    ][$methodName] ?? null;
+                    if ($dynamicFn !== null && in_array($receiverType, [Type::VAR, Type::OBJECT], true)) {
+                        return $dynamicFn . '(' . $object . ')';
+                    }
                     return $this->genToConvertCall($object, $methodName, $receiverType);
                 }
             }
@@ -842,8 +922,10 @@ trait MethodCallTrait
         }
 
         // Method calls that can be lowered to a native call
-        if (($this->isVarExpr($expr->var) || $materializedNativeReceiver || $materializedTypedPropertyReceiver)
-            and $this->isNamedMethod($expr->name)) {
+        if (($this->isVarExpr($expr->var) || $materializedNativeReceiver || $materializedTypedPropertyReceiver || $materializedUserReceiver)
+            && !$typedPropertyHasInaccessibleMethod
+            && $typedPropertyLexicalPrivateClass === ''
+            && $this->isNamedMethod($expr->name)) {
             $type = $this->getVarType($object);
             if ($class !== '' && $this->isNativeObjectClass($class)) {
                 // Native objects have their own C++ virtual thunk for an
@@ -913,10 +995,10 @@ trait MethodCallTrait
                 $this->fatalError($expr, "Cannot call method `{$methodName}()` on variable of type {$type}");
             }
             if ($this->debug) {
-                $this->context->beforeStmtLines[] = $this->formatCppLineComment(
+                $this->addBeforeStmtLine($this->formatCppLineComment(
                     'Method Call: ',
                     $object . '->' . $this->parseIdentifier($expr->name) . '()'
-                );
+                ));
             }
             $nativeFunc = false;
             try {
@@ -927,7 +1009,9 @@ trait MethodCallTrait
                         if ($this->shouldUseDynamicCallForNativeArgs($nativeFunc, $expr->args)) {
                             return $this->genRuntimeObjectMethodCall($object, $this->getMethodPtr($class, $methodName), $expr->args, $methodName, $class);
                         }
-                        return $this->parseNativeMethodCall($object, $nativeFunc, $expr->args);
+                        $call = $this->parseNativeMethodCall($object, $nativeFunc, $expr->args);
+                        $expr->setAttribute(self::ATTR_LOWERED_TYPE, $this->getNativeCallResultStorageType($this->getFunction($nativeFunc)));
+                        return $call;
                     } catch (PlaceHolder) {
                         return $this->genPlaceHolder($this->genArray([$object, $method]));
                     }
@@ -937,9 +1021,10 @@ trait MethodCallTrait
                     $class,
                     $methodName,
                     $this->isDefinitelyObjectReceiver($expr->var, $object, $class, $type),
+                    $expr,
                 );
                 if ($extension !== null) {
-                    return $this->parseUniversalMethodCall($expr, $object, $methodName, $extension);
+                    return $this->parseUniversalMethodCall($expr, $object, $methodName, $this->guardExtensionReceiver($extension, $expr->var, $methodName));
                 }
                 try {
                     $directMagicCall = $this->parseDirectNativeMagicCall($expr, $object, $class, $method);
@@ -959,9 +1044,10 @@ trait MethodCallTrait
                     $class,
                     $methodName,
                     $this->isDefinitelyObjectReceiver($expr->var, $object, $class, $type),
+                    $expr,
                 );
                 if ($extension !== null) {
-                    return $this->parseUniversalMethodCall($expr, $object, $methodName, $extension);
+                    return $this->parseUniversalMethodCall($expr, $object, $methodName, $this->guardExtensionReceiver($extension, $expr->var, $methodName));
                 }
             }
         }
@@ -993,9 +1079,10 @@ trait MethodCallTrait
                 $extensionClass,
                 $methodName,
                 $this->isDefinitelyObjectReceiver($expr->var, $object, $extensionClass, $type),
+                $expr,
             );
             if ($extension !== null) {
-                return $this->parseUniversalMethodCall($expr, $object, $methodName, $extension, false);
+                return $this->parseUniversalMethodCall($expr, $object, $methodName, $this->guardExtensionReceiver($extension, $expr->var, $methodName), false);
             }
         }
 
@@ -1016,9 +1103,14 @@ trait MethodCallTrait
             $magicMethod,
             $this->isVarExpr($expr->var) && $this->parseIdentifier($expr->var) === 'this_',
         ) || $typedPropertyLexicalPrivateClass !== '';
+        $closureInvoke = false;
+        if (strcasecmp($funcName, '__invoke') === 0) {
+            $closureClass = $class !== '' ? $class : $receiverClass;
+            $closureInvoke = strcasecmp(ltrim($closureClass, '\\'), 'Closure') === 0;
+        }
         $resolvedMethodPtr = false;
         if ($class && $funcName && !$magicMethod) {
-            if ($this->isInternalClass($class)) {
+            if (!$closureInvoke && $this->isInternalClass($class) && Reflection::hasMethod($class, $funcName)) {
                 $methodPtr = $this->getMethodPtr($class, $funcName);
                 $resolvedMethodPtr = true;
             } else {
@@ -1029,26 +1121,30 @@ trait MethodCallTrait
         }
 
         if (empty($expr->args)) {
+            if ($closureInvoke) {
+                return 'typephp_call_closure(' . $object . ')';
+            }
             if ($requiresDynamicScope && $this->methodDef) {
                 if (!$resolvedMethodPtr) {
                     if (!$cacheMethod) {
-                        return 'php::callScoped(' . $object . ', ' . $methodPtr . ', '
-                            . $this->getCallableScopeExpr() . ')';
+                        return 'typephp_call_method_scoped_cached(' . $object . ', ' . $methodPtr . ', '
+                            . $this->getCallableScopeExpr() . ', ' . self::UNCACHED_METHOD_CALL_SLOT . ')';
                     }
                     return 'typephp_call_method_scoped_cached(' . $object . ', ' . $methodPtr . ', '
                         . $this->getCallableScopeExpr() . ', ' . $this->getMethodCallCache() . ')';
                 }
-                // The method is already a stable zend_function* from the
-                // project symbol cache. A second callable cache would only
-                // add guards before the same direct call.
-                return 'php::callScoped(' . $object . ', ' . $methodPtr . ', ' . $this->getCallableScopeExpr() . ')';
+                // Scoped dispatch resolves a name; its Variant overload
+                // must never receive the cached zend_function* pointer.
+                return 'php::callScoped(' . $object . ', ' . $method . ', ' . $this->getCallableScopeExpr() . ')';
             }
             if (!$resolvedMethodPtr) {
                 if (!$cacheMethod) {
-                    return $object . '.call(' . $methodPtr . ')';
+                    return 'typephp_call_method_cached(' . $object . ', ' . $methodPtr . ', '
+                        . self::UNCACHED_METHOD_CALL_SLOT . ')';
                 }
-                return 'typephp_call_method_cached(' . $object . ', ' . $methodPtr . ', '
+                $fallback = 'typephp_call_method_cached(' . $object . ', ' . $methodPtr . ', '
                     . $this->getMethodCallCache() . ')';
+                return $this->parseGuardedInterfaceCall($object, $class, $funcName, $fallback) ?? $fallback;
             }
             return $object . '.call(' . $methodPtr . ')';
         }
@@ -1059,23 +1155,30 @@ trait MethodCallTrait
                     ? ($typedPropertySignatureClass === ''
                         ? self::DYNAMIC_CALLED_CLASS
                         : $typedPropertySignatureClass)
-                    : $class;
+                    : ($declaredSignatureClass === ''
+                        ? self::DYNAMIC_CALLED_CLASS
+                        : $declaredSignatureClass);
                 $callArgs = $this->parseCallArgs(
                     $expr->args,
                     $funcName,
                     $callArgClass,
                 );
+                if ($closureInvoke) {
+                    return 'typephp_call_closure(' . $object . ', ' . $callArgs . ')';
+                }
                 if ($requiresDynamicScope && $this->methodDef) {
                     if (!$cacheMethod) {
-                        return 'php::callScoped(' . $object . ', ' . $methodPtr . ', '
-                            . $this->getCallableScopeExpr() . ', ' . $callArgs . ')';
+                        return 'typephp_call_method_scoped_cached(' . $object . ', ' . $methodPtr . ', '
+                            . $this->getCallableScopeExpr() . ', ' . self::UNCACHED_METHOD_CALL_SLOT . ', '
+                            . $callArgs . ')';
                     }
                     return 'typephp_call_method_scoped_cached(' . $object . ', ' . $methodPtr . ', '
                         . $this->getCallableScopeExpr() . ', ' . $this->getMethodCallCache() . ', '
                         . $callArgs . ')';
                 }
                 if (!$cacheMethod) {
-                    return $object . '.call(' . $methodPtr . ', ' . $callArgs . ')';
+                    return 'typephp_call_method_cached(' . $object . ', ' . $methodPtr . ', '
+                        . self::UNCACHED_METHOD_CALL_SLOT . ', ' . $callArgs . ')';
                 }
                 return 'typephp_call_method_cached(' . $object . ', ' . $methodPtr . ', '
                     . $this->getMethodCallCache() . ', ' . $callArgs . ')';
@@ -1091,6 +1194,124 @@ trait MethodCallTrait
         } catch (PlaceHolder) {
             return $this->genPlaceHolder($this->genArray([$object, $method]));
         }
+    }
+
+    protected function isInstanceofKeywordCall(NodeAbstract $expr): bool
+    {
+        return $expr instanceof Expr\MethodCall && $expr->name instanceof Node\Identifier
+            && strcasecmp($expr->name->toString(), 'instanceOf') === 0;
+    }
+
+    protected function createInstanceofKeywordExpression(Expr\MethodCall $expr): Expr\Instanceof_
+    {
+        if ($expr->isFirstClassCallable()) {
+            $this->fatalError($expr, 'The instanceOf keyword method cannot be converted to a callable');
+        }
+        if (count($expr->args) !== 1 || !$expr->args[0] instanceof Node\Arg || $expr->args[0]->unpack) {
+            $this->fatalError($expr, 'The instanceOf method expects exactly one non-unpacked class argument');
+        }
+        $argument = $expr->args[0];
+        if ($argument->name !== null && $argument->name->toString() !== 'class') {
+            $this->fatalError($argument, 'Unknown named parameter $' . $argument->name->toString() . ' for instanceOf()');
+        }
+        $target = $argument->value;
+        if ($target instanceof Expr\ClassConstFetch && $target->class instanceof Node\Name
+            && $target->name instanceof Node\Identifier && strcasecmp($target->name->toString(), 'class') === 0) {
+            $class = $this->resolveCompileTimeInstanceofClass($target->class);
+            if ($this->isNativeObjectClass($this->detectClassOfExpr($expr->var))
+                || ($class !== null && $class !== ''
+                    && ($this->hasClass($class) || $this->isInterface($class) || $this->isInternalClass($class)))) {
+                // A known class literal has the same class entry and branch
+                // refinement as the named instanceof operator, without lookup
+                // by string or boxing a Native pointer.
+                $target = clone $target->class;
+            }
+        }
+        return new Expr\Instanceof_($expr->var, $target, $expr->getAttributes());
+    }
+
+    /**
+     * Specialize simple interface calls when the caller's file supplies one
+     * concrete implementation. Keeping the candidate local also keeps its
+     * native symbol and implementation set in the caller's incremental unit.
+     */
+    private function parseGuardedInterfaceCall(string $object, string $interface, string $method, string $fallback): ?string
+    {
+        if ($interface === '' || !$this->hasInterface($interface) || !$this->hasVar($object)) {
+            return null;
+        }
+        $contract = $this->findAotInterfaceMethodFunctionDef($interface, $method);
+        if ($contract === null || $contract->argInfoList !== [] || $contract->returnsByRef
+            || !in_array($contract->returnType, [Type::INT, Type::FLOAT, Type::BOOL, Type::STR], true)) {
+            return null;
+        }
+
+        $candidate = null;
+        foreach ($this->symbols->classes() as $definition) {
+            if ($definition->sourceFile !== $this->file || $definition->trait !== null
+                || $definition->nativeObject || $definition->enum || ($definition->flags & Modifiers::ABSTRACT)) {
+                continue;
+            }
+            foreach ($this->getClassImplementedInterfaces($definition) as $implemented) {
+                if (strcasecmp(ltrim($implemented, '\\'), ltrim($interface, '\\')) !== 0) {
+                    continue;
+                }
+                if ($candidate !== null) {
+                    return null;
+                }
+                $candidate = $definition;
+                break;
+            }
+        }
+        // Skip inherited bodies and classes with potentially custom handlers.
+        if ($candidate === null || $candidate->extends !== '' || !$candidate->hasMethod($method)) {
+            return null;
+        }
+        $implementation = $candidate->getMethod($method);
+        $function = $implementation->functionDef;
+        if (!($implementation->flags & Modifiers::PUBLIC)
+            || ($implementation->flags & (Modifiers::STATIC | Modifiers::ABSTRACT))
+            || $function === null || $function->stub || $function->argInfoList !== []
+            || $function->returnsByRef || $function->generator || $function->hasMultiReturn()
+            || $function->returnType !== $contract->returnType) {
+            return null;
+        }
+        $native = $this->getNativeName($implementation->name, $candidate->namespace, $candidate->name);
+        if (!$this->hasFunction($native)) {
+            return null;
+        }
+
+        $ce = $this->getLocalClassEntryPtr($candidate->getNamespacedName(false));
+        // A Variant receiver needs a named Object for the native reference
+        // parameter. Materialize it only on the matched branch.
+        [$call, $before] = $this->captureStmtLines(fn() => $this->parseNativeMethodCall($object, $native, []));
+        $direct = 'php::Var(' . $call . ')';
+        if ($before !== []) {
+            $direct = '[&]() -> php::Var { ' . implode(' ', $before) . ' return ' . $direct . '; }()';
+        }
+        // The type is an upper bound. Only an exact Zend class match proves
+        // the native body. Keep lazy objects and invalid receivers on Zend's
+        // path so their initialization and errors are handled normally.
+        return '(EXPECTED(' . $object . '.isObject() && ' . $object . '.ce() == ' . $ce
+            . ' && !zend_object_is_lazy(' . $object . '.object()))'
+            . ' ? ' . $direct . ' : ' . $fallback . ')';
+    }
+
+    /**
+     * Static types cannot prove an object receiver is non-null: a local may
+     * have been assigned null on some path. Mark the extension call so the
+     * receiver is checked at runtime, matching PHP's member-call-on-null Error.
+     */
+    private function guardExtensionReceiver(array $extension, Expr $receiver, string $method): array
+    {
+        if ($extension['handler'] !== 'provider_extension' || $receiver instanceof Expr\New_) {
+            return $extension;
+        }
+        if ($this->isVarExpr($receiver) && $this->parseIdentifier($receiver) === 'this_') {
+            return $extension;
+        }
+        $extension['null_guard'] = $method;
+        return $extension;
     }
 
     private function isDefinitelyObjectReceiver(
@@ -1156,7 +1377,7 @@ trait MethodCallTrait
         [$value, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($target);
         $this->appendCapturedStmtLinesToContext($beforeStmts);
         $classVar = $this->addTmpVar(Type::VAR);
-        $this->context->beforeStmtLines[] = $classVar . ' = ' . $value . ';';
+        $this->addBeforeStmtLine($classVar . ' = ' . $value . ';');
         $this->appendCapturedStmtLinesToContext($afterStmts);
 
         return $classVar;
@@ -1330,10 +1551,10 @@ trait MethodCallTrait
             $calledCe = $this->getCalledCeExpr();
             $fn = $calledCe . ', php::getMethod(' . $calledCe . ', ' . $methodPtr . ')';
             if ($this->debug) {
-                $this->context->beforeStmtLines[] = $this->formatCppLineComment(
+                $this->addBeforeStmtLine($this->formatCppLineComment(
                     'Static Method Call: ',
                     'static::' . $method . '()'
-                );
+                ));
             }
             $placeHolder = $this->genArray([$this->getCalledClassExpr(), $methodPtr]);
             // Used to resolve the method signature when detecting by-reference arguments (late static binding is resolved within the current class hierarchy)
@@ -1358,10 +1579,10 @@ trait MethodCallTrait
             $rtFunc = $method;
             $rtClass = $class;
             if ($this->debug) {
-                $this->context->beforeStmtLines[] = $this->formatCppLineComment(
+                $this->addBeforeStmtLine($this->formatCppLineComment(
                     'Static Method Call: ',
                     $class . '::' . $method . '()'
-                );
+                ));
             }
 
             if ($canUseDirectCallScope) {

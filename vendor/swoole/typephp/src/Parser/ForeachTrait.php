@@ -1,17 +1,19 @@
 <?php
+
 /**
- * This file is part of TypePHP.
+ * This file is part of TypePHP(AOT).
  *
- * Lowers foreach iteration, destructuring, and by-reference value assignment.
+ * @link     https://www.swoole.com/aot/
+ * @contact  service@swoole.com
  */
 
 namespace TypePhp\Parser;
 
-use TypePhp\Type;
-
 use PhpParser\Node\ArrayItem;
 use PhpParser\Node\Expr;
+use PhpParser\Node\Scalar\Int_;
 use PhpParser\Node\Stmt\Foreach_;
+use TypePhp\Type;
 
 trait ForeachTrait
 {
@@ -26,19 +28,20 @@ trait ForeachTrait
                 if ($item->byRef) {
                     $this->fatalError($item, 'Foreach list destructuring cannot bind items by reference');
                 }
-                $key = $item->key ? $this->parseArrayKey($item->key, true) : (string) $k;
                 if ($item->value instanceof Expr\List_) {
+                    $key = $item->key ? $this->parseArrayKey($item->key, true) : (string) $k;
                     $nestedTmpVar = $this->genTmpVarName();
                     $this->addLocalVar($nestedTmpVar, Type::VAR);
                     $code .= $this->getIndent() . $nestedTmpVar . ' = ' . $listTmpVar . '.item(' . $key . ');' . PHP_EOL;
                     $code .= $this->parseForeachItemAsList($nestedTmpVar, $item->value->items);
                     continue;
                 }
-                $var = $this->parseWritableIdentifier($item->value);
-                if ($this->isVarExpr($item->value) and !$this->hasVar($var)) {
-                    $this->addLocalVar($var, Type::VAR);
-                }
-                $code .= $this->getIndent() . $var . ' = ' . $listTmpVar . '.item(' . $key . ');' . PHP_EOL;
+                $value = new Expr\ArrayDimFetch(
+                    new Expr\Variable($listTmpVar, $item->getAttributes()),
+                    $item->key ?? new Int_($k, $item->getAttributes()),
+                    $item->getAttributes(),
+                );
+                $code .= $this->getIndent() . $this->parseDestructuringWrite($item->value, $value) . ';' . PHP_EOL;
             } else {
                 $this->fatalError($item, 'Unsupported foreach item type');
             }
@@ -58,6 +61,17 @@ trait ForeachTrait
         }
 
         $keyVar = $this->parseIdentifier($node->keyVar);
+        if ($this->isVarExpr($node->keyVar) && $this->hasVar($keyVar)
+            && $this->getRawVarType($keyVar) !== $defaultType
+        ) {
+            $key = $this->genTmpVarName();
+            $this->addLocalVar($key, $defaultType);
+            return $this->getIndent() . $key . ' = ' . $keyExpr . ';' . PHP_EOL
+                . $this->getIndent() . $this->parseDestructuringWrite(
+                    $node->keyVar,
+                    new Expr\Variable($key, $node->keyVar->getAttributes()),
+                ) . ';' . PHP_EOL;
+        }
         $this->checkVar($node, $keyVar, $defaultType);
         return $this->getIndent() . $keyVar . ' = ' . $keyExpr . ';' . PHP_EOL;
     }
@@ -107,6 +121,20 @@ trait ForeachTrait
         }
 
         if ($this->isVarExpr($node->valueVar)) {
+            if ($this->hasVar($valueVar)
+                && !in_array($this->getRawVarType($valueVar), [Type::VAR, Type::REF], true)
+            ) {
+                // A reused typed local keeps its storage, just like an ordinary
+                // assignment from mixed. Delegate the write to the AST-based
+                // assignment path for conversions and declared-type checks.
+                $value = $this->genTmpVarName();
+                $this->addLocalVar($value, Type::VAR);
+                return $this->getIndent() . $value . ' = ' . $valueExpr . ';' . PHP_EOL
+                    . $this->getIndent() . $this->parseDestructuringWrite(
+                        $node->valueVar,
+                        new Expr\Variable($value, $node->valueVar->getAttributes()),
+                    ) . ';' . PHP_EOL;
+            }
             if (!$this->hasVar($valueVar) || $this->getVarType($valueVar) !== Type::REF) {
                 $this->checkVar($node, $valueVar);
             }
@@ -139,8 +167,7 @@ trait ForeachTrait
         Foreach_ $node,
         string $iterableVar,
         bool $allowDirectArrayTargets = false,
-    ): string
-    {
+    ): string {
         $iterator = $this->genTmpVarName();
         $byRef = $node->byRef ? 'true' : 'false';
         $scope = $this->class ? $this->getLocalClassEntryPtr($this->getFullClassName()) : 'nullptr';
@@ -156,35 +183,35 @@ trait ForeachTrait
             }
         }
 
-        $code = '{' . PHP_EOL;
-        $this->indentLevel++;
-        $code .= $this->getIndent() . "php::ForeachIterator $iterator{{$iterableVar}, $byRef, $scope};" . PHP_EOL;
         if ($directValue !== null) {
             $next = $directKey === null
-                ? "$iterator.nextValue($directValue)"
-                : "$iterator.nextKeyValue($directKey, $directValue)";
+                ? "{$iterator}.nextValue({$directValue})"
+                : "{$iterator}.nextKeyValue({$directKey}, {$directValue})";
         } else {
-            $next = "$iterator.next()";
+            $next = "{$iterator}.next()";
         }
-        $code .= $this->getIndent() . "while ($next) {" . PHP_EOL;
-        $this->indentLevel++;
+        $code = '{' . PHP_EOL;
+        $code .= $this->withIndentedBlock(function () use ($node, $iterator, $iterableVar, $byRef, $scope, $next, $directValue): string {
+            $code = $this->getIndent() . "php::ForeachIterator {$iterator}{{$iterableVar}, {$byRef}, {$scope}};" . PHP_EOL;
+            $code .= $this->getIndent() . "while ({$next}) {" . PHP_EOL;
+            [$assignments, $body] = $this->withIndentedBlock(function () use ($node, $iterator, $directValue): array {
+                $assignments = '';
+                if ($directValue === null) {
+                    $assignments .= $this->parseForeachKeyAssignment($node, $iterator . '.key()');
+                    $assignments .= $this->parseForeachValueAssignment(
+                        $node,
+                        $iterator . '.value()',
+                        $iterator . '.assignValueRef',
+                    );
+                }
+                return [$assignments, $this->parseForeachBody($node)];
+            });
 
-        if ($directValue === null) {
-            $code .= $this->parseForeachKeyAssignment($node, $iterator . '.key()');
-            $code .= $this->parseForeachValueAssignment(
-                $node,
-                $iterator . '.value()',
-                $iterator . '.assignValueRef',
-            );
-        }
-
-        $body = $this->parseForeachBody($node);
-        $this->indentLevel--;
-
-        $code .= $this->parseBeforeStmtLines();
-        $code .= $body;
-        $code .= $this->getIndent() . '}';
-        $this->indentLevel--;
+            $code .= $assignments;
+            $code .= $this->parseBeforeStmtLines();
+            $code .= $body;
+            return $code . $this->getIndent() . '}';
+        });
         $code .= PHP_EOL . $this->getIndent() . '}';
 
         return $code;
@@ -216,6 +243,10 @@ trait ForeachTrait
     {
         if (($typedArray = $this->getTypedArrayDefinition($node->expr)) !== null) {
             return $this->parseTypedArrayForeach($node, $typedArray);
+        }
+        $typedProperty = $this->getTypedArrayPropertyDefinition($node->expr);
+        if ($typedProperty !== null && !$node->byRef && $this->canBindTypedPropertyForeachTargets($node, $typedProperty)) {
+            return $this->parseTypedArrayForeach($node, $typedProperty, true);
         }
         if ($node->byRef) {
             $this->assertImmutableMutationTarget($node->expr);
@@ -269,4 +300,27 @@ trait ForeachTrait
         return $code;
     }
 
+    private function canBindTypedPropertyForeachTargets(Foreach_ $node, array $definition): bool
+    {
+        $keyName = null;
+        foreach ([[$node->keyVar, $definition['keyType'], ''],
+            [$node->valueVar, $definition['type'], $definition['class'] ?? '']] as [$target, $type, $class]) {
+            if ($target === null) {
+                continue;
+            }
+            if (!$this->isVarExpr($target)) {
+                return false;
+            }
+            $name = $this->parseVariable($target);
+            if ($name === $keyName || isset($this->context->varTypeDegradations[$name])) {
+                return false;
+            }
+            if ($this->hasVar($name) && ($this->getRawVarType($name) !== $type
+                || ($class !== '' && $this->getDeclaredObjectType($name) !== $class))) {
+                return false;
+            }
+            $keyName = $name;
+        }
+        return true;
+    }
 }

@@ -105,16 +105,16 @@
         },
         {
             "name": "league/climate",
-            "version": "3.12.0",
-            "version_normalized": "3.12.0.0",
+            "version": "3.12.1",
+            "version_normalized": "3.12.1.0",
             "dist": {
                 "type": "zip",
-                "url": "https://mirrors.tencent.com/repository/composer/league/climate/3.12.0/league-climate-3.12.0.zip",
-                "reference": "653297fb93b4702f3c02ca9dd662f123208f765c",
+                "url": "https://mirrors.tencent.com/repository/composer/league/climate/3.12.1/league-climate-3.12.1.zip",
+                "reference": "f54b411e2a9670ce4d6264ccf771f8af2e0e40ae",
                 "shasum": ""
             },
             "require": {
-                "php": "^7.3 || ^8.0",
+                "php": "^8.1",
                 "psr/log": "^1.0 || ^2.0 || ^3.0",
                 "seld/cli-prompt": "^1.0"
             },
@@ -127,7 +127,7 @@
             "suggest": {
                 "ext-mbstring": "If ext-mbstring is not available you MUST install symfony/polyfill-mbstring"
             },
-            "time": "2026-08-27T08:24:22+00:00",
+            "time": "2026-11-22T18:58:23+00:00",
             "type": "library",
             "installation-source": "dist",
             "autoload": {
@@ -162,7 +162,7 @@
             ],
             "support": {
                 "issues": "https://github.com/thephpleague/climate/issues",
-                "source": "https://github.com/thephpleague/climate/tree/3.12.0"
+                "source": "https://github.com/thephpleague/climate/tree/3.12.1"
             },
             "install-path": "../league/climate"
         },
@@ -357,12 +357,12 @@
         },
         {
             "name": "nikic/php-parser",
-            "version": "v5.9.0",
-            "version_normalized": "5.9.0.0",
+            "version": "v5.10.0",
+            "version_normalized": "5.10.0.0",
             "dist": {
                 "type": "zip",
-                "url": "https://mirrors.tencent.com/repository/composer/nikic/php-parser/v5.9.0/nikic-php-parser-v5.9.0.zip",
-                "reference": "9e33da9553fe7786f0962b35f4e4ecf01be89def",
+                "url": "https://mirrors.tencent.com/repository/composer/nikic/php-parser/v5.10.0/nikic-php-parser-v5.10.0.zip",
+                "reference": "95d3450d7b8421795182fb4e310aa3c949423fa7",
                 "shasum": ""
             },
             "require": {
@@ -374,7 +374,7 @@
                 "ircmaxell/php-yacc": "^0.0.7",
                 "phpunit/phpunit": "^9.0"
             },
-            "time": "2026-09-13T18:51:52+00:00",
+            "time": "2026-11-28T17:47:43+00:00",
             "bin": [
                 "bin/php-parse"
             ],
@@ -405,7 +405,7 @@
             ],
             "support": {
                 "issues": "https://github.com/nikic/PHP-Parser/issues",
-                "source": "https://github.com/nikic/PHP-Parser/tree/v5.9.0"
+                "source": "https://github.com/nikic/PHP-Parser/tree/v5.10.0"
             },
             "install-path": "../nikic/php-parser"
         },
@@ -560,12 +560,12 @@
         },
         {
             "name": "swoole/phpx",
-            "version": "v2.9.3",
-            "version_normalized": "2.9.3.0",
+            "version": "v2.9.8",
+            "version_normalized": "2.9.8.0",
             "dist": {
                 "type": "zip",
-                "url": "https://mirrors.tencent.com/repository/composer/swoole/phpx/v2.9.3/swoole-phpx-v2.9.3.zip",
-                "reference": "a0138bbdd6cbfda62225adc56c558d0742114c8a",
+                "url": "https://mirrors.tencent.com/repository/composer/swoole/phpx/v2.9.8/swoole-phpx-v2.9.8.zip",
+                "reference": "90e6d22a9c3f4d5dbd2c75d62e90bf5adfe58c89",
                 "shasum": ""
             },
             "require": {
@@ -575,7 +575,7 @@
                 "friendsofphp/php-cs-fixer": "^3.75",
                 "phpunit/phpunit": "^10.0"
             },
-            "time": "2026-09-29T10:12:16+00:00",
+            "time": "2026-11-13T07:53:47+00:00",
             "bin": [
                 "bin/phpx"
             ],
@@ -597,6 +597,7 @@
                         "src/core/decimal_nano.cc",
                         "src/core/debug.cc",
                         "src/core/foreach_iterator.cc",
+                        "src/core/keyword_method.cc",
                         "src/core/native_gc.cc",
                         "src/core/object.cc",
                         "src/core/scope.cc",
@@ -716,18 +717,18 @@
             ],
             "support": {
                 "issues": "https://github.com/swoole/phpx/issues",
-                "source": "https://github.com/swoole/phpx/tree/v2.9.3"
+                "source": "https://github.com/swoole/phpx/tree/v2.9.8"
             },
             "install-path": "../swoole/phpx"
         },
         {
             "name": "swoole/typephp",
-            "version": "v0.9.4",
-            "version_normalized": "0.9.4.0",
+            "version": "v0.10.1",
+            "version_normalized": "0.10.1.0",
             "dist": {
                 "type": "zip",
-                "url": "https://mirrors.tencent.com/repository/composer/swoole/typephp/v0.9.4/swoole-typephp-v0.9.4.zip",
-                "reference": "874b82e96a2383712e8faf8177c6c715587e3546",
+                "url": "https://mirrors.tencent.com/repository/composer/swoole/typephp/v0.10.1/swoole-typephp-v0.10.1.zip",
+                "reference": "c5599c5c9e8597e7124dd79db94739cabe39c526",
                 "shasum": ""
             },
             "require": {
@@ -737,7 +738,7 @@
                 "marcj/topsort": "^2.0",
                 "nikic/php-parser": "^5.6",
                 "php": ">=8.4 <8.6",
-                "swoole/phpx": "~2.9.3",
+                "swoole/phpx": "~2.9.8",
                 "symfony/var-dumper": "^8.0",
                 "symfony/yaml": "^8.0"
             },
@@ -747,7 +748,7 @@
                 "phpunit/phpunit": "^10.4",
                 "swoole/php-nano": "^1.1"
             },
-            "time": "2026-09-30T04:56:36+00:00",
+            "time": "2026-11-13T07:55:34+00:00",
             "bin": [
                 "bin/tpc",
                 "bin/tpc.php"
@@ -772,7 +773,7 @@
             "description": "TypePHP native AOT compiler",
             "support": {
                 "issues": "https://github.com/swoole/typephp/issues",
-                "source": "https://github.com/swoole/typephp/tree/v0.9.4"
+                "source": "https://github.com/swoole/typephp/tree/v0.10.1"
             },
             "install-path": "../swoole/typephp"
         },
@@ -840,12 +841,12 @@
         },
         {
             "name": "symfony/polyfill-mbstring",
-            "version": "v1.43.0",
-            "version_normalized": "1.43.0.0",
+            "version": "v1.44.1",
+            "version_normalized": "1.44.1.0",
             "dist": {
                 "type": "zip",
-                "url": "https://mirrors.tencent.com/repository/composer/symfony/polyfill-mbstring/v1.43.0/symfony-polyfill-mbstring-v1.43.0.zip",
-                "reference": "4d5d331bf731e0aedbc6b2f5e61135b7b7996a72",
+                "url": "https://mirrors.tencent.com/repository/composer/symfony/polyfill-mbstring/v1.44.1/symfony-polyfill-mbstring-v1.44.1.zip",
+                "reference": "405fab322b57b5de45db8af1b1ef00d2190c8637",
                 "shasum": ""
             },
             "require": {
@@ -858,7 +859,7 @@
             "suggest": {
                 "ext-mbstring": "For best performance"
             },
-            "time": "2026-09-24T15:19:04+00:00",
+            "time": "2026-12-05T12:29:41+00:00",
             "type": "library",
             "extra": {
                 "thanks": {
@@ -898,18 +899,18 @@
                 "shim"
             ],
             "support": {
-                "source": "https://github.com/symfony/polyfill-mbstring/tree/v1.43.0"
+                "source": "https://github.com/symfony/polyfill-mbstring/tree/v1.44.1"
             },
             "install-path": "../symfony/polyfill-mbstring"
         },
         {
             "name": "symfony/var-dumper",
-            "version": "v8.1.7",
-            "version_normalized": "8.1.7.0",
+            "version": "v8.2.1",
+            "version_normalized": "8.2.1.0",
             "dist": {
                 "type": "zip",
-                "url": "https://mirrors.tencent.com/repository/composer/symfony/var-dumper/v8.1.7/symfony-var-dumper-v8.1.7.zip",
-                "reference": "741a8c4c948b0bb9bd3653daacd3644c73c40ea5",
+                "url": "https://mirrors.tencent.com/repository/composer/symfony/var-dumper/v8.2.1/symfony-var-dumper-v8.2.1.zip",
+                "reference": "83dab7c8b27fd78a4394c5ae91411003bf9a5252",
                 "shasum": ""
             },
             "require": {
@@ -917,17 +918,18 @@
                 "symfony/polyfill-mbstring": "^1.0"
             },
             "conflict": {
-                "symfony/console": "<7.4",
+                "symfony/console": "<8.2",
                 "symfony/error-handler": "<7.4"
             },
             "require-dev": {
-                "symfony/console": "^7.4|^8.0",
+                "symfony/console": "^8.2",
                 "symfony/http-kernel": "^7.4|^8.0",
+                "symfony/messenger": "^7.4|^8.0",
                 "symfony/process": "^7.4|^8.0",
                 "symfony/uid": "^7.4|^8.0",
                 "twig/twig": "^3.12|^4.0"
             },
-            "time": "2026-09-03T16:02:27+00:00",
+            "time": "2026-11-28T16:34:09+00:00",
             "bin": [
                 "Resources/bin/var-dump-server"
             ],
@@ -964,18 +966,18 @@
                 "dump"
             ],
             "support": {
-                "source": "https://github.com/symfony/var-dumper/tree/v8.1.7"
+                "source": "https://github.com/symfony/var-dumper/tree/v8.2.1"
             },
             "install-path": "../symfony/var-dumper"
         },
         {
             "name": "symfony/yaml",
-            "version": "v8.1.8",
-            "version_normalized": "8.1.8.0",
+            "version": "v8.2.2",
+            "version_normalized": "8.2.2.0",
             "dist": {
                 "type": "zip",
-                "url": "https://mirrors.tencent.com/repository/composer/symfony/yaml/v8.1.8/symfony-yaml-v8.1.8.zip",
-                "reference": "030e96eed0303223bfca3af9109e9e64830b6ec3",
+                "url": "https://mirrors.tencent.com/repository/composer/symfony/yaml/v8.2.2/symfony-yaml-v8.2.2.zip",
+                "reference": "0125834befd5ec35e087c7b4df9d4181a4837149",
                 "shasum": ""
             },
             "require": {
@@ -983,13 +985,14 @@
                 "symfony/polyfill-ctype": "^1.8"
             },
             "conflict": {
-                "symfony/console": "<7.4"
+                "symfony/console": "<8.2"
             },
             "require-dev": {
-                "symfony/console": "^7.4|^8.0",
+                "opis/json-schema": "^2.6",
+                "symfony/console": "^8.2",
                 "yaml/yaml-test-suite": "*"
             },
-            "time": "2026-09-26T06:33:49+00:00",
+            "time": "2026-12-16T07:52:44+00:00",
             "bin": [
                 "Resources/bin/yaml-lint"
             ],
@@ -1019,7 +1022,7 @@
             "description": "Loads and dumps YAML files",
             "homepage": "https://symfony.com",
             "support": {
-                "source": "https://github.com/symfony/yaml/tree/v8.1.8"
+                "source": "https://github.com/symfony/yaml/tree/v8.2.2"
             },
             "install-path": "../symfony/yaml"
         },

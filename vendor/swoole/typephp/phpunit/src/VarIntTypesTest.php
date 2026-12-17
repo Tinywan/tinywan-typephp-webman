@@ -1,8 +1,18 @@
 <?php
+/**
+ * This file is part of TypePHP(AOT).
+ *
+ * @link     https://www.swoole.com/aot/
+ * @contact  service@swoole.com
+ */
 
 use TypePhp\CompilerTest;
 use TypePhp\Exception\TestError;
 
+/**
+ * @internal
+ * @coversNothing
+ */
 final class VarIntTypesTest extends BaseTest
 {
     public function testRemovedNativeTypesDirectiveHasStableMigrationDiagnostic(): void
@@ -46,17 +56,15 @@ final class VarIntTypesTest extends BaseTest
         self::assertStringNotContainsString('php::Var integer = 42L;', $defaultCode);
     }
 
-    public function testNativeIntegerCannotBeReusedAsForeachKey(): void
+    public function testNativeIntegerReusedAsForeachKeyKeepsNativeStorage(): void
     {
-        $this->expectException(TestError::class);
-        $this->expectExceptionMessage(
-            'Cannot assign value to variable $index of type php::Int with type php::Var',
-        );
-
-        $this->compileSource(
+        $code = $this->compileSource(
             $this->createCompiler(),
             TYPEPHP_ROOT_PATH . '/phpunit/code/foreach-key-native-reuse.php',
         );
+        self::assertMatchesRegularExpression('/php::Int index = php::toInt\(100L{1,2}\);/', $code);
+        self::assertMatchesRegularExpression('/index = php::toInt\(tmp_var_\d+\);/', $code);
+        self::assertSame(1, substr_count($code, '.key()'));
     }
 
     public function testVarIntAndExplicitAnyCanBeReusedAsForeachKeys(): void
@@ -110,6 +118,20 @@ final class VarIntTypesTest extends BaseTest
         self::assertStringContainsString('php::Int index', $code);
         self::assertMatchesRegularExpression('/index = php::toInt\([^;]+\.item\(0L?/', $code);
         self::assertStringContainsString('php::toInt(', $code);
+    }
+
+    public function testForeachDestructuringConvertsExistingNativeTargets(): void
+    {
+        $code = $this->compileSource(
+            $this->createCompiler(),
+            TYPEPHP_ROOT_PATH . '/phpunit/code/foreach-destructuring-native-reuse.php',
+        );
+
+        foreach (['integer' => 'Int', 'floating' => 'Float', 'boolean' => 'Bool'] as $name => $conversion) {
+            self::assertMatchesRegularExpression('/' . $name . ' = php::to' . $conversion . '\([^;]+\.item\(/', $code);
+        }
+        self::assertStringContainsString('php::Str string', $code);
+        self::assertSame(2, preg_match_all('/integer = php::toInt\([^;]+\.item\(/', $code));
     }
 
     private function createCompiler(): CompilerTest

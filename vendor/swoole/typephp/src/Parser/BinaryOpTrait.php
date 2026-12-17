@@ -21,12 +21,13 @@ trait BinaryOpTrait
 {
     protected function parseBinaryOp(NodeAbstract $left, NodeAbstract $right, string $op): string
     {
+        $this->assertStdContainerArithmeticOperands($left, $right, $op);
         $this->assertExprCanBeUsedAsValue($left, 'binary operand');
         $this->assertExprCanBeUsedAsValue($right, 'binary operand');
 
         $this->demoteAutoDecimalLiteralAgainstFloat($left, $right);
 
-        // Arithmetic logic: convert to a numeric type first when possible
+        // Preserve string operands; their conversion belongs to Zend at runtime.
         $leftExpr  = $this->parseOrderedBinaryOperand($left);
         $rightExpr = $this->parseOrderedBinaryOperand($right);
 
@@ -35,6 +36,7 @@ trait BinaryOpTrait
 
         $leftType  = $this->detectTypeOfExpr($left);
         $rightType = $this->detectTypeOfExpr($right);
+        $this->assertPhpArrayArithmeticOperands($left, $right, $op, $leftType, $rightType);
 
         if ($leftType === Type::BIGFLOAT || $rightType === Type::BIGFLOAT) {
             // BigFloat cannot implicitly mix with BigInt or Decimal — risk of precision loss
@@ -120,6 +122,48 @@ trait BinaryOpTrait
             $this->fatalError($left, "Operator '{$op}' is not supported for Big* numeric types");
         }
 
+        if (in_array($op, ['==', '!=', '<', '<=', '>', '>='], true)) {
+            if (!$this->hasOnlyNativeScalarOperands($leftType, $rightType)) {
+                return $this->emitDynamicBinaryOp($leftExpr, $rightExpr, $op);
+            }
+            // PHP compares a bool with another scalar as two booleans. This
+            // differs from arithmetic, where C++ promotes bool to an integer.
+            if (Type::getReferencedType($leftType) === Type::BOOL
+                || Type::getReferencedType($rightType) === Type::BOOL
+            ) {
+                $leftExpr = $this->convertBoolExpr($leftExpr, $leftType);
+                $rightExpr = $this->convertBoolExpr($rightExpr, $rightType);
+                return '((' . $leftExpr . ') ' . $op . ' (' . $rightExpr . '))';
+            }
+        }
+
+        $this->guardLiteralDivisionByZero($left, $right, $op);
+
+        if ($this->hasDynamicScalarOperand($leftType, $rightType)) {
+            return $this->emitDynamicBinaryOp($leftExpr, $rightExpr, $op);
+        }
+
+        // C++ integer-only operators require integral operands even when a
+        // native float participates. Conversion happens before the operation.
+        if ($this->hasOnlyNativeScalarOperands($leftType, $rightType)
+            && in_array($op, ['%', '&', '|', '^', '<<', '>>'], true)
+            && ($leftType !== Type::INT || $rightType !== Type::INT)
+        ) {
+            $leftValue = $this->constantNumericValue($left, true);
+            $rightValue = $this->constantNumericValue($right, true);
+            if ($leftValue !== null && $rightValue !== null) {
+                $integerLeft = new Node\Scalar\Int_((int) $leftValue, $left->getAttributes());
+                $integerRight = new Node\Scalar\Int_((int) $rightValue, $right->getAttributes());
+                $folded = in_array($op, ['<<', '>>'], true)
+                    ? $this->tryFoldConstantShift($integerLeft, $integerRight, $op, $leftExpr, $rightExpr)
+                    : $this->tryFoldConstantIntArithmetic($integerLeft, $integerRight, $op);
+                if ($folded !== null) {
+                    return $folded;
+                }
+            }
+            return $this->emitNativeIntegerBinaryOp($leftExpr, $rightExpr, $op);
+        }
+
         // Only promote between native types (Int ↔ Float).  When one side is
         // php::Var, let the Variant operator handle type coercion so that
         // run-time PHP type-juggling rules are followed correctly.
@@ -128,8 +172,6 @@ trait BinaryOpTrait
         } elseif ($rightType === Type::FLOAT && $leftType === Type::INT) {
             $leftExpr = $this->convertExprType($leftExpr, $leftType, Type::FLOAT);
         }
-
-        $this->guardLiteralDivisionByZero($left, $right, $op);
 
         $constantDivisionByZero = $this->handleNestedConstantDivisionByZero(
             $left,
@@ -236,6 +278,70 @@ trait BinaryOpTrait
         }
 
         return '((' . $leftExpr . ') ' . $op . ' (' . $rightExpr . '))';
+    }
+
+    protected function assertPhpArrayArithmeticOperands(
+        NodeAbstract $left,
+        NodeAbstract $right,
+        string $operator,
+        ?string $leftType = null,
+        ?string $rightType = null,
+    ): void
+    {
+        $op = rtrim($operator, '=');
+        if (!in_array($op, ['+', '-', '*', '/', '%', '**', '&', '|', '^', '<<', '>>'], true)) {
+            return;
+        }
+
+        $leftType = Type::getReferencedType($this->detectOperatorOperandType($left, $leftType));
+        $rightType = Type::getReferencedType($this->detectOperatorOperandType($right, $rightType));
+        if ($leftType !== Type::ARRAY && $rightType !== Type::ARRAY) {
+            return;
+        }
+        if ($op === '+') {
+            if ($leftType === Type::ARRAY && $rightType === Type::ARRAY) {
+                return;
+            }
+            $other = $leftType === Type::ARRAY ? $right : $left;
+            $otherType = $leftType === Type::ARRAY ? $rightType : $leftType;
+            // A dynamic value may be another array, so union needs a runtime
+            // check. Every other arithmetic/bitwise operator rejects arrays
+            // regardless of the other operand's runtime type.
+            if (in_array($otherType, [Type::VAR, Type::REF], true) && !$this->isNullExpr($other)) {
+                return;
+            }
+        }
+
+        $this->fatalError($left, 'Unsupported operand types: '
+            . $this->staticTypeNameOfExpr($left, $leftType) . ' ' . $operator . ' '
+            . $this->staticTypeNameOfExpr($right, $rightType));
+    }
+
+    protected function hasDynamicScalarOperand(string $leftType, string $rightType): bool
+    {
+        return in_array(Type::getReferencedType($leftType), [Type::STR, Type::VAR, Type::REF], true)
+            || in_array(Type::getReferencedType($rightType), [Type::STR, Type::VAR, Type::REF], true);
+    }
+
+    protected function hasOnlyNativeScalarOperands(string $leftType, string $rightType): bool
+    {
+        $nativeTypes = [Type::BOOL, Type::INT, Type::FLOAT];
+        return in_array(Type::getReferencedType($leftType), $nativeTypes, true)
+            && in_array(Type::getReferencedType($rightType), $nativeTypes, true);
+    }
+
+    protected function emitDynamicBinaryOp(string $left, string $right, string $op): string
+    {
+        $left = 'php::Var(' . $left . ')';
+        $right = 'php::Var(' . $right . ')';
+        return $op === '**'
+            ? '(' . $left . ').pow(' . $right . ')'
+            : '((' . $left . ') ' . $op . ' (' . $right . '))';
+    }
+
+    protected function emitNativeIntegerBinaryOp(string $left, string $right, string $op): string
+    {
+        return '((' . $this->convertIntExpr($left) . ') ' . $op . ' (' . $this->convertIntExpr($right) . '))';
     }
 
     /**
@@ -463,6 +569,9 @@ trait BinaryOpTrait
         if ($expr instanceof Node\Scalar\Float_) {
             return $expr->value;
         }
+        if (($bool = $this->nativeBoolLiteral($expr)) !== null) {
+            return $bool === 'true' ? 1 : 0;
+        }
         if ($expr instanceof Node\Expr\UnaryPlus) {
             return $this->constantNumericValue($expr->expr, $nativeSemantics);
         }
@@ -607,10 +716,18 @@ trait BinaryOpTrait
 
     protected function shouldMaterializeOrderedOperand(NodeAbstract $expr): bool
     {
+        // eval/include still execute code, produce output and throw. Preserve
+        // their evaluation order without promising access to AOT caller state.
         // A closure or arrow function body does not run when the closure is
         // created, so nothing inside it can execute at this operand position.
         if ($expr instanceof Expr\Closure || $expr instanceof Expr\ArrowFunction) {
             return false;
+        }
+
+        // Runtime constant lookups can throw or autoload a class. Preserve
+        // their position even when their names contain no side effects.
+        if ($expr instanceof Expr\ConstFetch) {
+            return !$this->isHoistSafeConstFetch($expr);
         }
 
         if ($expr instanceof Expr\FuncCall
@@ -629,6 +746,7 @@ trait BinaryOpTrait
             || $expr instanceof Expr\ArrayDimFetch
             || $expr instanceof Expr\PropertyFetch
             || $expr instanceof Expr\StaticPropertyFetch
+            || $expr instanceof Expr\ClassConstFetch
             || $expr instanceof Expr\Ternary
             || $expr instanceof Expr\Match_
             || $expr instanceof Expr\NullsafeMethodCall
@@ -664,10 +782,18 @@ trait BinaryOpTrait
 
     protected function parseOrderedBinaryOperand(NodeAbstract $expr): string
     {
+        if (($bool = $this->nativeBoolLiteral($expr)) !== null) {
+            return $bool;
+        }
         return $this->parseOrderedOperand($expr, true);
     }
 
-    protected function parseOrderedOperand(NodeAbstract $expr, bool $numeric, bool $forceMaterialize = false): string
+    protected function parseOrderedOperand(
+        NodeAbstract $expr,
+        bool $numeric,
+        bool $forceMaterialize = false,
+        bool $preserveReference = false,
+    ): string
     {
         $this->assertExprCanBeUsedAsValue($expr, 'operand');
         if (!$forceMaterialize && !$this->shouldMaterializeOrderedOperand($expr)) {
@@ -681,11 +807,9 @@ trait BinaryOpTrait
         $nativeClass = $this->detectClassOfExpr($expr);
         if ($this->isNativeObjectClass($nativeClass)) {
             $type = $this->getNativeObjectPointerType($nativeClass);
-            $tmpVar = $this->genTmpVarName();
-            $this->addLocalVar($tmpVar, $type);
-            $this->addNativeObject($tmpVar, $nativeClass);
+            $tmpVar = $this->addObjectTmpVar($nativeClass);
         } else {
-            $type = $this->getOrderedOperandTmpType($expr, (string) $value);
+            $type = $preserveReference ? Type::VAR : $this->getOrderedOperandTmpType($expr, (string) $value);
             $tmpVar = $this->addTmpVar($type);
         }
         if ($this->usesNativeScalarStorage($type)) {
@@ -694,19 +818,7 @@ trait BinaryOpTrait
             // element), so normalize it at the materialization boundary.
             $value = $this->convertExprFromType($type, (string) $value);
         }
-        $this->context->beforeStmtLines[] = $tmpVar . ' = ' . $value . ';';
-        $this->appendCapturedStmtLinesToContext($afterStmts);
-        if ($this->isNativeObjectClass($nativeClass)) {
-            $this->context->afterStmtLines[] = $tmpVar . ' = nullptr;';
-        } elseif (in_array($type, [Type::VAR, Type::STR, Type::ARRAY, Type::OBJECT], true)) {
-            // The declaration is function-scoped, but PHP releases an owned
-            // expression temporary after the statement that consumes it.
-            // All zval-owning PHPX wrappers must be cleared here: an Object is
-            // directly observable through __destruct(), while an Array may own
-            // objects whose destruction would otherwise also be delayed until
-            // the native function returns.
-            $this->context->afterStmtLines[] = $tmpVar . '.unset();';
-        }
+        $this->materializeStatementTemporary($tmpVar, $value, $afterStmts, $preserveReference);
         return $tmpVar;
     }
 
@@ -778,6 +890,10 @@ trait BinaryOpTrait
         }
 
         if ($expr instanceof Expr\ArrayDimFetch) {
+            $lowered = $this->getLoweredExpressionType($expr);
+            if ($lowered !== null && $this->usesNativeScalarStorage($lowered)) {
+                return $lowered;
+            }
             return Type::VAR;
         }
 
@@ -800,7 +916,7 @@ trait BinaryOpTrait
     protected function appendCapturedStmtLinesToContext(array $stmts): void
     {
         foreach ($stmts as $stmt) {
-            $this->context->beforeStmtLines[] = $stmt;
+            $this->addBeforeStmtLine($stmt);
         }
     }
 
@@ -857,9 +973,9 @@ trait BinaryOpTrait
                 // Assignment into an already-declared Variant materializes an
                 // independent value. Do not use copy-initialization here:
                 // mandatory C++ copy elision could retain an Indirect alias.
-                $this->context->beforeStmtLines[] = $accumulator . ' = ' . $value . ';';
+                $this->addBeforeStmtLine($accumulator . ' = ' . $value . ';');
             } else {
-                $this->context->beforeStmtLines[] = $accumulator . ' += ' . $value . ';';
+                $this->addBeforeStmtLine($accumulator . ' += ' . $value . ';');
             }
         }
 
@@ -965,7 +1081,7 @@ trait BinaryOpTrait
                 $type = $this->detectTypeOfExpr($item);
                 // C++17 evaluates the braced-list elements in order. The
                 // temporary is still required because lowering a later operand
-                // may append captured beforeStmtLines ahead of the entire
+                // may append captured prelude statements ahead of the entire
                 // concat expression; without it, those statements could
                 // overtake an earlier Call.
                 $snapshotEarlierRead = $index >= 1
@@ -1093,10 +1209,12 @@ trait BinaryOpTrait
         if ($pythonOperator !== null) {
             return $pythonOperator;
         }
+        $this->assertStdContainerArithmeticOperands($expr->left, $expr->right, '**');
         $this->assertExprCanBeUsedAsValue($expr->left, 'binary operand');
         $this->assertExprCanBeUsedAsValue($expr->right, 'binary operand');
         $leftType = $this->detectTypeOfExpr($expr->left);
         $rightType = $this->detectTypeOfExpr($expr->right);
+        $this->assertPhpArrayArithmeticOperands($expr->left, $expr->right, '**', $leftType, $rightType);
         if ($leftType === Type::DECIMAL || $rightType === Type::DECIMAL
             || $leftType === Type::BIGFLOAT || $rightType === Type::BIGFLOAT) {
             $this->fatalError($expr, "Operator '**' is not supported for Decimal or BigFloat; use pow() where supported");
@@ -1114,6 +1232,20 @@ trait BinaryOpTrait
         }
         $left  = $this->parseOrderedOperand($expr->left, false);
         $right = $this->parseOrderedOperand($expr->right, false);
+        if ($this->hasDynamicScalarOperand($leftType, $rightType)) {
+            return $this->emitDynamicBinaryOp($left, $right, '**');
+        }
+        if ($this->hasOnlyNativeScalarOperands($leftType, $rightType)
+            && (!$this->varIntTypes
+                || $this->isExplicitNativeArithmeticExpr($expr->left)
+                || $this->isExplicitNativeArithmeticExpr($expr->right)
+                || $leftType === Type::FLOAT || $rightType === Type::FLOAT)
+        ) {
+            $left = $this->convertExprFromType($leftType, $left);
+            $right = $this->convertExprFromType($rightType, $right);
+            $pow = 'std::pow(' . $left . ', ' . $right . ')';
+            return $this->detectTypeOfExpr($expr) === Type::FLOAT ? $pow : $this->convertIntExpr($pow);
+        }
         return 'php::fn::pow(' . $left . ', ' . $right . ')';
     }
 
@@ -1151,6 +1283,9 @@ trait BinaryOpTrait
         if ($pythonOperator !== null) {
             return $pythonOperator;
         }
+        if ($this->hasOnlyNativeScalarOperands($this->detectTypeOfExpr($expr->left), $this->detectTypeOfExpr($expr->right))) {
+            return $this->parseBinaryOp($expr->left, $expr->right, '==');
+        }
         return $this->genBigNumericCmp($expr, ' == 0')
             ?? 'php::equals(' . $this->parseCompareExpr($expr->left) . ', ' . $this->parseCompareExpr($expr->right) . ')';
     }
@@ -1160,6 +1295,9 @@ trait BinaryOpTrait
         $pythonOperator = $this->parsePythonBinaryOperator($expr);
         if ($pythonOperator !== null) {
             return $pythonOperator;
+        }
+        if ($this->hasOnlyNativeScalarOperands($this->detectTypeOfExpr($expr->left), $this->detectTypeOfExpr($expr->right))) {
+            return $this->parseBinaryOp($expr->left, $expr->right, '!=');
         }
         return $this->genBigNumericCmp($expr, ' != 0')
             ?? '!php::equals(' . $this->parseCompareExpr($expr->left) . ', ' . $this->parseCompareExpr($expr->right) . ')';
@@ -1257,16 +1395,14 @@ trait BinaryOpTrait
         $this->assertExprCanBeUsedAsCondition($left, 'logical operand');
         $this->assertExprCanBeUsedAsCondition($right, 'logical operand');
 
-        $leftExpr = $this->parseNumericIdentifier($left);
+        // Finish the left operand, including reference bridge commits and
+        // postfix updates, before deciding whether to evaluate the right.
+        $leftExpr = $this->parseOrderedBinaryOperand($left);
         $this->checkVarMustExist($left, $leftExpr);
 
-        $rightBeforeStmtCount = count($this->context->beforeStmtLines);
-        $rightAfterStmtCount = count($this->context->afterStmtLines);
-        $rightExpr = $this->parseNumericIdentifier($right);
-        $rightBeforeStmts = array_slice($this->context->beforeStmtLines, $rightBeforeStmtCount);
-        $rightAfterStmts = array_slice($this->context->afterStmtLines, $rightAfterStmtCount);
-        $this->context->beforeStmtLines = array_slice($this->context->beforeStmtLines, 0, $rightBeforeStmtCount);
-        $this->context->afterStmtLines = array_slice($this->context->afterStmtLines, 0, $rightAfterStmtCount);
+        [$rightExpr, $rightBeforeStmts, $rightAfterStmts] = $this->captureStmtLines(
+            fn() => $this->parseNumericIdentifier($right),
+        );
         $this->checkVarMustExist($right, $rightExpr);
 
         $leftBool = $this->convertPythonObjectToBool($left, (string) $leftExpr)
@@ -1440,7 +1576,17 @@ trait BinaryOpTrait
         string $op
     ): void
     {
-        if (($op === '/' or $op === '%' or $op === '/=' or $op === '%=') and $this->isZeroLiteral($right)) {
+        if (!in_array($op, ['/', '%', '/=', '%='], true)) {
+            return;
+        }
+        $zeroDivisor = $this->isZeroLiteral($right) || $this->nativeBoolLiteral($right) === 'false';
+        if (in_array($op, ['%', '%='], true)
+            && $this->hasOnlyNativeScalarOperands($this->detectTypeOfExpr($left), $this->detectTypeOfExpr($right))
+        ) {
+            $value = $this->constantNumericValue($right, true);
+            $zeroDivisor = $zeroDivisor || ($value !== null && (int) $value === 0);
+        }
+        if ($zeroDivisor) {
             if (!$this->usesPhpArithmeticForZeroDivisor($left, $right)) {
                 $this->fatalError($right, 'Cannot divide or modulo by zero');
             }
@@ -1459,9 +1605,12 @@ trait BinaryOpTrait
      */
     protected function usesPhpArithmeticForZeroDivisor(NodeAbstract $left, NodeAbstract $right): bool
     {
-        return $this->varIntTypes
-            || $this->detectTypeOfExpr($left) === Type::VAR
-            || $this->detectTypeOfExpr($right) === Type::VAR;
+        $leftType = $this->detectTypeOfExpr($left);
+        $rightType = $this->detectTypeOfExpr($right);
+        return $this->hasDynamicScalarOperand($leftType, $rightType)
+            || ($this->varIntTypes
+                && in_array($leftType, [Type::INT, Type::FLOAT], true)
+                && in_array($rightType, [Type::INT, Type::FLOAT], true));
     }
 
     protected function parseBinaryOpMinus(Expr\BinaryOp\Minus $expr): string

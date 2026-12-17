@@ -94,7 +94,15 @@ trait IncrementalCompilationTrait
                 if (!is_bool($emits)) {
                     return false;
                 }
-                return !$emits || is_file($this->getCppFile($source));
+                if ($emits && !is_file($this->getCppFile($source))) {
+                    return false;
+                }
+                // Different targets can share generated paths in one build
+                // directory. A target's saved state alone does not prove that
+                // the files still contain that target's declarations and code.
+                $hashes = $metadata['generatedHashes'] ?? null;
+                return is_array($hashes)
+                    && $hashes === $this->getIncrementalOutputHashes($source, $emits);
             },
             $this->climate->arguments->defined('force'),
         );
@@ -184,10 +192,7 @@ trait IncrementalCompilationTrait
 
     protected function rebuildIncrementalGlobalState(): void
     {
-        foreach ($this->globalVarDeclInFile as $name => $_file) {
-            unset($this->symbolDeclInFile[$this->getGlobalDependencySymbol($name)]);
-        }
-        $this->globalVarDeclInFile = [];
+        $this->clearGlobalDependencyOwners();
         $this->nativeStaticInitializerDeclInFile = [];
         foreach ($this->globalVarsInFile as $file => $globals) {
             ksort($globals, SORT_STRING);
@@ -195,11 +200,7 @@ trait IncrementalCompilationTrait
                 if (!isset($this->nativeGlobalObjects[$name])) {
                     $this->globalVars[$name] = $type;
                 }
-                if (!isset($this->globalVarDeclInFile[$name])) {
-                    $this->globalVarDeclInFile[$name] = $file;
-                    $this->symbolDeclInFile[$this->getGlobalDependencySymbol($name)] = $file;
-                }
-                $this->symbolCallInFile[$file][] = $this->getGlobalDependencySymbol($name);
+                $this->recordGlobalDependencyUsage($file, $name);
             }
         }
         foreach ($this->nativeStaticInitializersInFile as $file => $initializers) {
@@ -249,26 +250,27 @@ trait IncrementalCompilationTrait
             $previous = $this->incrementalFileMetadata[$path]
                 ?? $this->getIncrementalBuildState()->metadata($path)
                 ?? [];
-            $declared = [];
-            foreach ($this->symbolDeclInFile as $symbol => $declaringFile) {
-                if ($declaringFile === $path) {
-                    $declared[] = $symbol;
-                }
-            }
+            $declared = $this->getFileDeclaredSymbols($path);
             sort($declared, SORT_STRING);
-            $used = array_values(array_unique($this->symbolCallInFile[$path] ?? []));
+            $used = $this->getFileSymbolUses($path);
             sort($used, SORT_STRING);
             $dependencies = $this->incrementalDependencies[$path] ?? [];
             sort($dependencies, SORT_STRING);
             $initializers = array_keys($this->nativeStaticInitializersInFile[$path] ?? []);
             sort($initializers, SORT_STRING);
+            $emits = $this->incrementalTranslationUnits[$path]
+                ?? (!$this->isStubFile($path) && (bool) ($previous['emitsTranslationUnit'] ?? false));
+            $hashes = $this->getIncrementalOutputHashes($path, $emits);
+            if ($hashes === null) {
+                throw new \RuntimeException('Cannot hash generated outputs for PHP source: ' . $path);
+            }
             $stateFiles[$path] = [
                 'hash' => $this->incrementalSourceHashes[$path],
                 'dependencies' => $dependencies,
                 'symbolsDeclared' => $declared,
                 'symbolsUsed' => $used,
-                'emitsTranslationUnit' => $this->incrementalTranslationUnits[$path]
-                    ?? (!$this->isStubFile($path) && (bool) ($previous['emitsTranslationUnit'] ?? false)),
+                'emitsTranslationUnit' => $emits,
+                'generatedHashes' => $hashes,
                 'header' => $this->getDeclarationHeaderFile($path),
                 'cpp' => $this->getCppFile($path),
                 'splitTranslationUnits' => $this->getSplitTranslationUnits($path),
@@ -284,15 +286,57 @@ trait IncrementalCompilationTrait
         );
     }
 
+    /** @return array<string, string>|null */
+    private function getIncrementalOutputHashes(string $source, bool $emits): ?array
+    {
+        $outputs = [$this->getDeclarationHeaderFile($source), $this->getArgInfoHeaderFile($source)];
+        if ($emits) {
+            $outputs[] = $this->getCppFile($source);
+        }
+        foreach ($this->getSplitTranslationUnits($source) as $part) {
+            $outputs[] = $part;
+        }
+        $hashes = [];
+        foreach ($outputs as $output) {
+            if (!is_file($output)) {
+                return null;
+            }
+            $hash = hash_file('sha256', $output);
+            if (!is_string($hash)) {
+                return null;
+            }
+            $hashes[$output] = $hash;
+        }
+        return $hashes;
+    }
+
     /** @param list<string> $files @return array<string, list<string>> */
     private function buildPhpFileDependencyGraph(array $files): array
     {
         $known = array_fill_keys($files, true);
+        $hierarchyDependencies = [];
+        // Dispatch in a base class (and its typed callers) depends on whether
+        // descendants override its methods. Keep these reverse inheritance
+        // edges even before an override exists, so adding/removing one cannot
+        // leave a cached direct call to the base implementation behind.
+        // Direct children suffice: dirty propagation walks the whole graph.
+        foreach ($this->classSubClasses as $class => $children) {
+            $parentFile = $this->getSymbolDeclarationFile($this->getClassDependencySymbol($class));
+            if (!is_string($parentFile) || !isset($known[$parentFile])) {
+                continue;
+            }
+            foreach ($children as $child) {
+                $childFile = $this->getSymbolDeclarationFile($this->getClassDependencySymbol($child));
+                if (is_string($childFile) && $childFile !== $parentFile && isset($known[$childFile])) {
+                    $hierarchyDependencies[$parentFile][$childFile] = true;
+                }
+            }
+        }
         $dependencies = [];
         foreach ($files as $file) {
-            $requirements = [];
-            foreach ($this->symbolCallInFile[$file] ?? [] as $symbol) {
-                $dependency = $this->symbolDeclInFile[$symbol] ?? null;
+            $requirements = $hierarchyDependencies[$file] ?? [];
+            foreach ($this->getFileSymbolUses($file) as $symbol) {
+                $dependency = $this->getSymbolDeclarationFile($symbol);
                 if (is_string($dependency)
                     && $dependency !== $file
                     && isset($known[$dependency])) {
@@ -329,25 +373,25 @@ trait IncrementalCompilationTrait
             }
             foreach ($metadata['symbolsDeclared'] ?? [] as $symbol) {
                 if (is_string($symbol) && str_starts_with($symbol, 'global:')) {
-                    $this->symbolDeclInFile[$symbol] = $file;
+                    $this->registerSymbolDeclaration($file, $symbol);
                 }
             }
         }
         foreach ($files as $file) {
-            foreach ($this->symbolCallInFile[$file] ?? [] as $symbol) {
+            foreach ($this->getFileSymbolUses($file) as $symbol) {
                 if (!str_starts_with($symbol, 'global:')
-                    || isset($this->symbolDeclInFile[$symbol])) {
+                    || $this->getSymbolDeclarationFile($symbol) !== null) {
                     continue;
                 }
                 // A newly introduced global has no previous owner. Assign one
                 // deterministically for this planning pass; conversion will
                 // record the actual first declaration owner in sorted order.
-                $this->symbolDeclInFile[$symbol] = $file;
+                $this->registerSymbolDeclaration($file, $symbol);
             }
         }
-        foreach ($this->symbolDeclInFile as $symbol => $file) {
+        foreach ($this->getSymbolDeclarations() as $symbol => $file) {
             if (str_starts_with($symbol, 'global:') && !isset($knownFiles[$file])) {
-                unset($this->symbolDeclInFile[$symbol]);
+                $this->forgetSymbolDeclaration($symbol);
             }
         }
     }

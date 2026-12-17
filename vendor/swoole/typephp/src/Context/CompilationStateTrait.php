@@ -21,7 +21,7 @@ trait CompilationStateTrait
 {
     protected function addLocalVar(string $name, string $type): void
     {
-        $this->context->localVars[$name] = $this->context->varTypeDegradations[$name] ?? $type;
+        $this->context->addLocalVar($name, $type);
     }
 
     /**
@@ -40,7 +40,7 @@ trait CompilationStateTrait
         foreach ($analysis['captures'] as $sourceName => $_) {
             $name = $this->escapeVarName($sourceName);
             if (isset($this->context->arguments[$name])) {
-                if (isset($this->context->typedArrays[$name])) {
+                if ($this->context->getTypedArrayContract($name) !== null) {
                     $this->fatalError(new Variable($sourceName), 'Typed arrays cannot be captured by reference');
                 }
                 if ($this->isStdContainerParameter($name)) {
@@ -59,23 +59,15 @@ trait CompilationStateTrait
                 // Keep the public/native ABI fixed, but make the PHP-visible
                 // parameter a local Var copy. Its declaration is emitted in the
                 // function preamble under the original source name.
-                $this->context->varTypeDegradations[$name] = Type::VAR;
-                $this->context->localVars[$name] = Type::VAR;
-                unset(
-                    $this->context->objects[$name],
-                    $this->context->declaredObjects[$name],
-                    $this->context->stableObjects[$name],
-                    $this->context->exactObjects[$name],
-                    $this->context->nonNullNativeObjects[$name],
-                );
+                $this->context->degradeArgumentStorageToVariant($name);
                 continue;
             }
 
-            $this->context->varTypeDegradations[$name] = Type::VAR;
+            $this->context->planVariantStorage($name);
             if (!isset($analysis['nonLocals'][$sourceName]) && !$this->hasVar($name)) {
                 // Reserve the slot now so object/std/native assignment paths do
                 // not commit metadata for a fixed local before seeing the use.
-                $this->context->localVars[$name] = Type::VAR;
+                $this->addLocalVar($name, Type::VAR);
             }
         }
     }
@@ -100,15 +92,7 @@ trait CompilationStateTrait
 
     protected function addTypedRefLocal(string $name, string $target, string $type): void
     {
-        if (!\TypePhp\Type::isTypedRefType($type)) {
-            throw new \LogicException('Typed reference local requires a typed-ref type');
-        }
-        $root = $this->context->typedRefRoots[$target] ?? $target;
-        $this->addLocalVar($name, $type);
-        $this->context->localVarInitializers[$name] = $target;
-        $this->context->typedRefBindings[$name] = $target;
-        $this->context->typedRefRoots[$name] = $root;
-        $this->context->typedRefAliases[$root][$name] = true;
+        $this->context->registerTypedRefLocal($name, $target, $type);
     }
 
     protected function isTypedRefLocal(string $name): bool
@@ -137,6 +121,21 @@ trait CompilationStateTrait
     {
         $var = $this->genTmpVarName();
         $this->addLocalVar($var, $type);
+        return $var;
+    }
+
+    /** Keep Native pointer storage separate from Zend-backed object temporaries. */
+    protected function addObjectTmpVar(string $class, string $storageType = Type::OBJECT): string
+    {
+        if ($this->isNativeObjectClass($class)) {
+            $var = $this->addTmpVar($this->getNativeObjectPointerType($class));
+            $this->addNativeObject($var, $class);
+        } else {
+            $var = $this->addTmpVar($storageType);
+            if ($class !== '') {
+                $this->addObject($var, $class);
+            }
+        }
         return $var;
     }
 
@@ -185,12 +184,7 @@ trait CompilationStateTrait
             return;
         }
         $this->globalVarsInFile[$this->file][$name] = $this->globalVars[$name] ?? Type::VAR;
-        $symbol = $this->getGlobalDependencySymbol($name);
-        if (!isset($this->globalVarDeclInFile[$name])) {
-            $this->globalVarDeclInFile[$name] = $this->file;
-            $this->symbolDeclInFile[$symbol] = $this->file;
-        }
-        $this->symbolCallInFile[$this->file][] = $symbol;
+        $this->recordGlobalDependencyUsage($this->file, $name);
     }
 
     protected function promoteGlobalOrStaticToNativeObject(
@@ -257,9 +251,9 @@ trait CompilationStateTrait
         }
         // Interfaces have no concrete method body for native calls. Abstract classes may have concrete methods.
         if ($this->isInterface($class)) {
-            $this->context->declaredObjects[$name] = $class;
+            $this->context->declareObjectClass($name, $class);
         } elseif ($this->isNativeClass($class) || $this->isInternalClass($class) || $this->isPythonFacadeClass($class)) {
-            $this->context->objects[$name] = $class;
+            $this->context->bindObjectDispatchClass($name, $class);
         }
     }
 
@@ -344,8 +338,9 @@ trait CompilationStateTrait
         // The function declaration was detected during the preprocessing stage but is not yet defined,
         // meaning it is in the current file but appears in the wrong order. Skip it and handle it later.
         $symbol = $this->getNativeFunctionDependencySymbol($name);
-        if (isset($this->symbolDeclInFile[$symbol])
-            and $this->symbolDeclInFile[$symbol] === $this->file
+        $declaringFile = $this->getSymbolDeclarationFile($symbol);
+        if ($declaringFile !== null
+            and $declaringFile === $this->file
             and !$this->hasFunction($name)) {
             $this->redoAfterDeclare[$name] = true;
             throw new Skip();

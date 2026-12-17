@@ -186,7 +186,7 @@ trait FuncCallOptimizer
                 'minArgs' => 0,
                 'maxArgs' => 0,
                 'returnType' => Type::INT,
-                'constantResult' => '2147483647L',
+                'constantResult' => $this->genIntegerLiteral(2147483647),
                 'intrinsic' => true,
             ],
             'getrandmax'        => [
@@ -194,7 +194,7 @@ trait FuncCallOptimizer
                 'minArgs' => 0,
                 'maxArgs' => 0,
                 'returnType' => Type::INT,
-                'constantResult' => '2147483647L',
+                'constantResult' => $this->genIntegerLiteral(2147483647),
                 'intrinsic' => true,
             ],
 
@@ -514,6 +514,13 @@ trait FuncCallOptimizer
             }
         }
 
+        if ($name === 'implode' && count($expr->args) === 1) {
+            if ($this->detectTypeOfExpr($expr->args[0]->value) === Type::ARRAY) {
+                return $target . '(php::empty_string, ' . $this->resolveArg($expr, 0, self::ARG_TYPE_ARRAY) . ')';
+            }
+            return $this->genRuntimeFunctionCall($this->getFuncPtr($name), $expr->args, $name);
+        }
+
         $args = $this->buildArgList($expr, $argTypeStr, $defaults, $nullables);
         return $target . '(' . implode(', ', $args) . ')';
     }
@@ -670,14 +677,14 @@ trait FuncCallOptimizer
             $array = $this->parseIdentifier($arg->var);
             if ($arg->dim !== null) {
                 $tmpRef = $this->genTmpVarName();
-                $this->context->beforeStmtLines[] = 'auto&& ' . $tmpRef . ' = ' . $array . '.item(' . $this->identifierToStr($arg->dim) . ', true);';
+                $this->addBeforeStmtLine('auto&& ' . $tmpRef . ' = ' . $array . '.item(' . $this->identifierToStr($arg->dim) . ', true);');
                 return $tmpRef;
             }
         }
         if ($this->isPropertyFetch($arg) and $this->isVarExpr($arg->var)) {
             $obj = $this->parseIdentifier($arg->var);
             $tmpRef = $this->genTmpVarName();
-            $this->context->beforeStmtLines[] = 'auto&& ' . $tmpRef . ' = ' . $obj . '.attr(' . $this->propertyNameToStr($arg->name) . ', php::AttrMode::Update);';
+            $this->addBeforeStmtLine('auto&& ' . $tmpRef . ' = ' . $obj . '.attr(' . $this->propertyNameToStr($arg->name) . ', php::AttrMode::Update);');
             return $tmpRef;
         }
         return $this->getArg($expr, $i);
@@ -1372,8 +1379,8 @@ trait FuncCallOptimizer
         foreach ($funcDef->argInfoList as $i => $argInfo) {
             if ($argInfo->variadic) {
                 $tmpVar = $this->addTmpVar(Type::ARRAY);
-                $this->context->beforeStmtLines[] = $tmpVar . ' = ' . $this->genArray($list) . ';';
-                $this->context->beforeStmtLines[] = $tmpVar . '.merge(' . $argInfo->name . ');';
+                $this->addBeforeStmtLine($tmpVar . ' = ' . $this->genArray($list) . ';');
+                $this->addBeforeStmtLine($tmpVar . '.merge(' . $argInfo->name . ');');
                 return $tmpVar;
             }
             $list[] = $argInfo->name;

@@ -90,7 +90,7 @@ trait DefaultArgumentGenerator
                         $code .= 'return ' . $plan->expr . ';' . PHP_EOL;
                     }
                 } else {
-                    $default = $this->convertRuntimeConstantDefault($type, $argInfo->default);
+                    $default = $this->convertDefaultArgumentValue($type, $argInfo);
                     $code .= 'return ' . $default . ';' . PHP_EOL;
                 }
 
@@ -101,25 +101,28 @@ trait DefaultArgumentGenerator
         return $code;
     }
 
-    /**
-     * Runtime constant lookup returns Variant, but a typed default helper must
-     * return its native C++ type explicitly. Convert the complete expression so
-     * constants nested in expressions are covered as well.
-     */
-    private function convertRuntimeConstantDefault(string $type, string $default): string
+    private function convertDefaultArgumentValue(string $type, ArgInfo $argInfo): string
     {
-        if (!str_contains($default, 'php::constant(')) {
-            return $default;
+        $value = $argInfo->default;
+        if ($type === Type::OBJECT && $argInfo->nullable
+            && $argInfo->defaultExpr !== null && $this->isNullExpr($argInfo->defaultExpr)) {
+            return 'php::Object{}';
         }
-
+        if ($argInfo->defaultType === $type) {
+            return $value;
+        }
+        // The conversion is selected exclusively from AST lowering metadata.
+        $fromType = $argInfo->defaultType ?? '';
         return match ($type) {
-            Type::INT => 'php::toInt(' . $default . ')',
-            Type::FLOAT => 'php::toFloat(' . $default . ')',
-            Type::BOOL => 'php::toBool(' . $default . ')',
-            Type::STR => 'php::toString(' . $default . ')',
-            Type::ARRAY => 'php::toArray(' . $default . ')',
-            Type::OBJECT => 'php::toObject(' . $default . ')',
-            default => $default,
+            Type::INT => $this->convertIntExpr($value, $fromType),
+            Type::FLOAT => $this->convertFloatExpr($value, $fromType),
+            Type::BOOL => $this->convertBoolExpr($value, $fromType),
+            Type::STR => 'php::toString(' . $value . ')',
+            Type::ARRAY => 'php::toArray(' . $value . ')',
+            Type::OBJECT => $argInfo->nullable
+                ? $this->convertNullableObjectExpr($value)
+                : 'php::toObject(' . $value . ')',
+            default => $value,
         };
     }
 

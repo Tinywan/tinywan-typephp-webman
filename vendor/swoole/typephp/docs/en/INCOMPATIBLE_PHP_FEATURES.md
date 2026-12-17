@@ -97,10 +97,10 @@ incompatible with or more restrictive than standard PHP.
   use the generated Closure arginfo automatically.
 - Reference assignment cannot create a reference from a complex static-property
   expression.
-- Calls whose argument signature cannot be determined at compile time — dynamic
-  calls, closure calls, and the like — cannot convert reference parameters
-  automatically; `std::ref()` or the equivalent keyword method `toRef()` must be
-  used explicitly.
+- Calls whose argument signature cannot be determined at compile time require
+  explicit `std::ref()` or the equivalent keyword method `toRef()`. Variable
+  method names, including nullsafe calls, follow the same rule. This is a settled
+  language design constraint; runtime reference inference is not planned.
 - `std::ref()` / `toRef()` only accept variables, array elements, or object
   properties.
 - Fixed `int`, `float`, `bool`, `string`, and `array` locals support a restricted
@@ -140,8 +140,10 @@ incompatible with or more restrictive than standard PHP.
 ## Object model
 
 - Reserved keyword methods such as `toInt()`, `toString()`, and `toArray()` are
-  resolved before ordinary object methods; an application method of the same
-  name that takes arguments is not called with ordinary object-method semantics.
+  resolved before ordinary object methods, except that a TypePHP-compiled class
+  declaring `toInt/toFloat/toString/toBool/toArray` with the exact keyword
+  signature (public, non-static, no parameters, exact non-nullable return type)
+  has its method called instead. Any other signature is a compile error.
 - `toAny()` and `toRef()` are non-overridable TypePHP keyword methods, and
   ordinary class-like declarations must not define methods with these names
   (method names are case-insensitive, per PHP rules). A Native class may only
@@ -166,6 +168,18 @@ incompatible with or more restrictive than standard PHP.
 
 ## Expressions and control flow
 
+- When an operand is statically known to be an `array`, arithmetic, bitwise
+  operations and compound assignments unsupported by PHP are compile-time
+  errors, including `array + int/float/bool/string/null/resource/object` and
+  `array * array`. `array + array` and `array += array` use PHP union semantics:
+  preserve keys and order, and keep the left value for duplicate keys.
+  Potentially valid combinations such as `array + mixed` retain runtime checks;
+  array comparisons and logical operations remain supported.
+- Arithmetic on native `int`/`float` (operators and universal methods such as
+  `div()`/`mod()`) uses C++ semantics: integer division or modulo by zero
+  raises SIGFPE, signed overflow is not promoted to float, and float division by
+  zero yields `inf`/`nan` rather than `DivisionByZeroError`. Use `var int` /
+  `var float` to get PHP semantics.
 - Dynamic dimension writes use PHPX's array/object/string abstractions. Exact
   ZendVM behavior is not promised when a key expression, `ArrayAccess` callback,
   or right-hand side rebinds the container or key between the read and write
@@ -190,6 +204,27 @@ incompatible with or more restrictive than standard PHP.
   it would in standard PHP.
 
 ## Runtime dynamic capabilities
+
+- `eval()`, `include`, `include_once`, `require`, and `require_once` only support self-contained PHP code. They do not provide standard PHP caller-context capture. Dynamic code must not depend on the TypePHP caller's `$this`, class or namespace scope, visibility privileges, locals, parameters, reference bindings, call stack, or other AOT execution state; reading or mutating that state from dynamic code is not guaranteed.
+- The compiler does not export or synchronize locals or parameters, create, retain, or emulate Zend caller frames for dynamic code, or disable native calls, devirtualization, or property hoisting merely because a method contains these constructs. Incidentally visible Zend context is outside the compatibility contract.
+- Constructing the source string or file path in TypePHP and receiving the result still use ordinary expression evaluation. Independent code can use its own variables, functions, classes, and available PHP built-ins. Return results explicitly instead of relying on shared `$GLOBALS`, implicit variable imports, or scope propagation. Source/path expression side effects, dynamic-code output, and exceptions retain their normal evaluation order.
+- This restriction concerns runtime source execution. It does not remove the type, reference, visibility, or lifetime protections required by ordinary dynamic calls, explicit callbacks, or Zend object interoperability.
+- The only recommended static/dynamic interoperability pattern is to return a `static closure` from the dynamic script, then call it from TypePHP with explicit arguments. Neither the script nor the closure may capture TypePHP caller variables, `$this`, lexical scope, or the call stack. The closure can use its own parameters and data defined by the dynamic script itself. Do not establish implicit channels through `$GLOBALS`, caller variable names, `self`, `parent`, `static`, or inherited visibility. For example:
+
+  ```php
+  $operation = eval('return static function (int $value): int { return $value + 1; };');
+  echo $operation(41); // 42: explicit argument passing
+
+  $operation = require __DIR__ . '/operation.php';
+  echo $operation(41);
+  ```
+
+  Contents of `operation.php`:
+
+  ```php
+  <?php
+  return static function (int $value): int { return $value + 1; };
+  ```
 
 - Ordinary Zend objects and dynamic class expressions support runtime `::class`
   and class-constant lookup. Native Classes still require the relevant class

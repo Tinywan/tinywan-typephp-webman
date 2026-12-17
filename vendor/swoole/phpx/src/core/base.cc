@@ -141,7 +141,9 @@ Variant global(const String &name) {
 void initGlobal(const String &name, Variant &var) {
     auto gvar = global(name);
     var.unset();
-    if (gvar.isNull()) {
+    // Another compiled module can already own a reference whose value is
+    // null. Null is a value, so only create a new symbol when the key is absent.
+    if (gvar.isNull() && !zend_hash_exists(&EG(symbol_table), name.str())) {
         auto ref = newReference();
         Z_TRY_ADDREF_P(ref.ptr());
         zend_hash_add_new(&EG(symbol_table), name.str(), ref.ptr());
@@ -303,6 +305,7 @@ static void initializeBoxResource() noexcept {
 static void initializeProcessState() noexcept {
     const auto initialize = []() noexcept {
         initializeBoxResource();
+        detail::initializeEmptyString();
         detail::initializeClosureCarrierHandlers();
 #ifndef PHPX_NANO
         python::initializeNativeApi();
@@ -754,7 +757,7 @@ Variant call(zend_function *func, Array &args, zend_array *named_args) {
 
 namespace {
 
-thread_local zend_class_entry *lexical_call_scope = nullptr;
+THREAD_LOCAL zend_class_entry *lexical_call_scope = nullptr;
 
 class LexicalCallScopeGuard final {
   public:
@@ -1169,9 +1172,8 @@ void unset(Variant &v, const OperationChain &list) {
             // An array's null key denotes "", whereas item(key, true)
             // normally treats null as append. Object dimension handlers must
             // still receive the original null key.
-            Variant empty_key;
             const Variant &key = current.isArray() && expr.second.isNull()
-                ? (empty_key = "")
+                ? static_cast<const Variant &>(empty_string)
                 : expr.second;
             if (last) {
                 current.offsetUnset(key);

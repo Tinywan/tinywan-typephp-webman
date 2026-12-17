@@ -6,6 +6,7 @@
 #include <zend_attributes.h>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <cstdlib>
 #include <type_traits>
 #include <string_view>
@@ -786,6 +787,12 @@ class PHPX_API MethodCallCacheSlot final {
   public:
     MethodCallCacheSlot() = default;
     ~MethodCallCacheSlot();
+    /**
+     * Stateless slot for call sites whose method name is a runtime value. It
+     * never caches, but resolves the name with method-call semantics (string
+     * only, no "Class::method" callable parsing).
+     */
+    static MethodCallCacheSlot &uncached();
     MethodCallCacheSlot(const MethodCallCacheSlot &) = delete;
     MethodCallCacheSlot &operator=(const MethodCallCacheSlot &) = delete;
 
@@ -975,7 +982,7 @@ static inline zend_class_entry *typephp_get_called_ce(php::Object &this_) noexce
 }
 
 static inline php::Str typephp_get_called_class(zend_class_entry *called_scope) {
-    return called_scope == nullptr ? php::Str("") : php::Str(called_scope->name);
+    return called_scope == nullptr ? php::empty_string : php::Str(called_scope->name);
 }
 
 /**
@@ -1054,6 +1061,110 @@ static inline bool typephp_array_isset(const php::Variant &array,
     }
     ZVAL_DEREF(value);
     return Z_TYPE_P(value) != IS_NULL && Z_TYPE_P(value) != IS_UNDEF;
+}
+
+/**
+ * Keyword conversions on a dynamic receiver. Only an object whose class
+ * declares the same-named method is dispatched to it (the compiler enforces the
+ * signature for compiled classes); every other value takes the inline direct
+ * conversion, so php::toInt() and friends keep their semantics and cost one
+ * type-tag test.
+ */
+PHPX_API bool typephp_keyword_object_to_int(const php::Variant &v, php::Int *out);
+PHPX_API bool typephp_keyword_object_to_float(const php::Variant &v, php::Float *out);
+PHPX_API bool typephp_keyword_object_to_string(const php::Variant &v, php::String *out);
+PHPX_API bool typephp_keyword_object_to_bool(const php::Variant &v, bool *out);
+
+// Native int/float universal methods keep the receiver's type, unlike the PHP
+// functions of the same names. abs(INT_MIN) wraps to INT_MIN as in C++ two's
+// complement arithmetic instead of becoming a float.
+static zend_always_inline php::Int typephp_int_abs(php::Int v) {
+    return v < 0 ? static_cast<php::Int>(0 - static_cast<uint64_t>(v)) : v;
+}
+
+static zend_always_inline php::Int typephp_native_max(php::Int a, php::Int b) {
+    return b > a ? b : a;
+}
+
+static zend_always_inline php::Int typephp_native_min(php::Int a, php::Int b) {
+    return b < a ? b : a;
+}
+
+static zend_always_inline php::Float typephp_native_max(php::Float a, php::Float b) {
+    return b > a ? b : a;
+}
+
+static zend_always_inline php::Float typephp_native_min(php::Float a, php::Float b) {
+    return b < a ? b : a;
+}
+
+static zend_always_inline php::Float typephp_float_pow(php::Float base, php::Float exp) {
+    return std::pow(base, exp);
+}
+
+PHPX_API void typephp_throw_member_call_on_non_object(const php::Variant &v, const char *method);
+
+// Static types cannot prove an object receiver is non-null; mirror PHP's
+// "Call to a member function on null" Error before an extension call.
+template <typename T>
+static zend_always_inline T &&typephp_object_receiver(T &&v, const char *method) {
+    const php::Variant &variant = v;
+    if (!variant.isObject()) {
+        typephp_throw_member_call_on_non_object(variant, method);
+    }
+    return std::forward<T>(v);
+}
+
+static zend_always_inline php::Int typephp_keyword_to_int(const php::Variant &v) {
+    php::Int out;
+    if (v.isObject() && typephp_keyword_object_to_int(v, &out)) {
+        return out;
+    }
+    return php::toInt(v);
+}
+
+static zend_always_inline php::Float typephp_keyword_to_float(const php::Variant &v) {
+    php::Float out;
+    if (v.isObject() && typephp_keyword_object_to_float(v, &out)) {
+        return out;
+    }
+    return php::toFloat(v);
+}
+
+static zend_always_inline php::String typephp_keyword_to_string(const php::Variant &v) {
+    if (v.isObject()) {
+        php::String out;
+        if (typephp_keyword_object_to_string(v, &out)) {
+            return out;
+        }
+    }
+    return php::toString(v);
+}
+
+static zend_always_inline bool typephp_keyword_to_bool(const php::Variant &v) {
+    bool out;
+    if (v.isObject() && typephp_keyword_object_to_bool(v, &out)) {
+        return out;
+    }
+    return php::toBool(v);
+}
+
+/** Known Closure::__invoke call: no method-name lookup or request-local cache. */
+PHPX_API php::Variant typephp_call_closure(const php::Variant &closure,
+                                          uint32_t param_count = 0,
+                                          zval *params = nullptr,
+                                          zend_array *named_args = nullptr);
+
+static inline php::Variant typephp_call_closure(const php::Variant &closure,
+                                                php::Args &args,
+                                                zend_array *named_args = nullptr) {
+    return typephp_call_closure(closure, args.count(), args.ptr(), named_args);
+}
+
+static zend_always_inline php::Variant typephp_call_closure(const php::Variant &closure,
+                                                            php::FixedArgs args,
+                                                            zend_array *named_args = nullptr) {
+    return typephp_call_closure(closure, args.count(), args.ptr(), named_args);
 }
 
 static inline php::Variant typephp_call_cached(const php::Variant &func,

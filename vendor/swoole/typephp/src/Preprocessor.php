@@ -44,6 +44,7 @@ use PhpParser\NodeAbstract;
 use PhpParser\NodeFinder;
 use PhpParser\NodeTraverser;
 use PhpParser\NodeVisitor\NameResolver;
+use TypePhp\Transform\KeywordMethodNameNormalizer;
 
 abstract class Preprocessor extends CompilerBase
 {
@@ -266,14 +267,12 @@ abstract class Preprocessor extends CompilerBase
         $fileDeps = [];
 
         // Build the dependency graph
-        foreach ($this->symbolCallInFile as $file => $symbols) {
+        foreach ($this->getSymbolUsesByFile() as $file => $symbols) {
             $deps = [];
             foreach ($symbols as $symbol) {
-                if (isset($this->symbolDeclInFile[$symbol])) {
-                    $depFile = $this->symbolDeclInFile[$symbol];
-                    if ($depFile !== $file) {
-                        $deps[] = $depFile;
-                    }
+                $depFile = $this->getSymbolDeclarationFile($symbol);
+                if ($depFile !== null && $depFile !== $file) {
+                    $deps[] = $depFile;
                 }
             }
             $deps = array_unique($deps);
@@ -445,7 +444,9 @@ abstract class Preprocessor extends CompilerBase
             '/',
             $this->getPhpxDir() . '/src/typephp/typephp_main_nano.cc',
         );
-        return $normalizedFile === $nanoLibraryEntry;
+        return $normalizedFile === $nanoLibraryEntry
+            || (isset($this->nanoRuntimeSources[$file])
+                && str_ends_with($normalizedFile, '/src/typephp/typephp_main_nano.cc'));
     }
 
     public function prepareFile(string $file): void
@@ -453,7 +454,7 @@ abstract class Preprocessor extends CompilerBase
         $previousPhase = $this->enterCompilerPhase(self::PHASE_PREPARE);
         try {
             $phpCode = $this->loadFile($file);
-            $this->symbolCallInFile[$this->file] = [];
+            $this->clearFileSymbolUses($this->file);
             $this->resetFile();
             $this->resetFunction();
             $this->resetMethod();
@@ -463,9 +464,8 @@ abstract class Preprocessor extends CompilerBase
             $this->climate->info('prepare: ' . $this->getRelativePath($this->file));
             try {
                 $ast = $this->getAstCache()->load($this->file, $phpCode);
-            } catch (\PhpParser\Error $e) {
-                $this->climate->red("Fatal error: {$e->getMessage()} in {$this->file}");
-                throw new SyntaxError($e->getMessage(), $e->getCode());
+            } catch (\PhpParser\Error $error) {
+                $this->fatalPhpParserError($error);
             }
 
             $this->stubImportLibrary = $this->stubFile && $this->hasLibraryImportAnnotation($ast)
@@ -480,6 +480,7 @@ abstract class Preprocessor extends CompilerBase
 
             $traverser = new NodeTraverser();
             $traverser->addVisitor(new NameResolver(null, ['replaceNodes' => false]));
+            $traverser->addVisitor(new KeywordMethodNameNormalizer());
             if ($this->isNanoPolicyMode()) {
                 $traverser->addVisitor(new NanoSyntaxValidationVisitor(
                     fn (Node $node, string $message) => $this->fatalError($node, $message),
@@ -934,11 +935,16 @@ abstract class Preprocessor extends CompilerBase
     {
         $this->resetFunction();
         $property->arrayInitPlan = null;
+        $property->defaultInit = '';
+        $property->defaultClean = '';
         if ($expression instanceof Node\Expr\Array_) {
             $property->arrayInitPlan = $this->buildLiteralArrayInitPlan($expression);
             $property->default = $property->arrayInitPlan->expr;
         } else {
-            $property->default = $this->parseIdentifier($expression);
+            $plan = $this->buildExpressionInitPlan($expression);
+            $property->default = $plan->expr;
+            $property->defaultInit = $plan->init;
+            $property->defaultClean = $plan->clean;
         }
     }
 
@@ -947,7 +953,14 @@ abstract class Preprocessor extends CompilerBase
         $this->resetFunction();
         $constant->arrayExpr = '';
         $constant->value = $this->parseIdentifier($expression);
-        if ($this->context->beforeStmtLines) {
+        $constant->loweredType = $this->getLoweredExpressionType($expression)
+            ?? $this->detectLiteralConstantType($expression);
+        // resetFunction() installed a fresh context, so the temporary counter
+        // reflects only this constant's lowering — a structural record of
+        // whether the value depends on prelude temporaries.
+        $constant->hasMaterializedTemporaries = $this->context->tmpVarIndex > 0
+            || $this->context->statements->hasBefore();
+        if ($this->context->statements->hasBefore()) {
             if ($this->context->localVars) {
                 $constant->arrayExpr .= $this->genScopeVarDecl();
             }
@@ -1082,7 +1095,7 @@ abstract class Preprocessor extends CompilerBase
         return ltrim($resolvedName->toString(), '\\');
     }
 
-    private function getExternalImportLibraryName(string $stubFile): string
+    protected function getExternalImportLibraryName(string $stubFile): string
     {
         $name = basename($stubFile, '.stub.php');
         $name = str_replace(['-', '*'], '_', $name);
@@ -1157,7 +1170,6 @@ abstract class Preprocessor extends CompilerBase
                 $this->recordSymbolUsingNode($node);
             }
         }
-        $this->deduplicateCurrentFileSymbolDependencies();
     }
 
     protected function recordSymbolUsingNode(Node $node): void
@@ -1169,7 +1181,22 @@ abstract class Preprocessor extends CompilerBase
                 ?? $node->name;
             $funcName = strtolower($resolvedName->toString());
             if (!$this->isInternalFunction($funcName)) {
-                $this->symbolCallInFile[$this->file][] = $this->getFunctionDependencySymbol($funcName);
+                $this->recordSymbolUse($this->file, $this->getFunctionDependencySymbol($funcName));
+            }
+            // An unqualified call in a namespace also searches the global
+            // function table. Providers can be prepared later, so retain both
+            // AST lookup candidates for headers and incremental invalidation.
+            // Imports, qualified and namespace-relative names have no fallback.
+            if ($node->name->isUnqualified()
+                && !$node->name instanceof Node\Name\FullyQualified
+                && !$node->name instanceof Node\Name\Relative
+                && $node->name->getAttribute('resolvedName') === null
+                && $node->name->getAttribute('namespacedName') instanceof Node\Name
+            ) {
+                $globalName = strtolower($node->name->toString());
+                if (!$this->isInternalFunction($globalName)) {
+                    $this->recordSymbolUse($this->file, $this->getFunctionDependencySymbol($globalName));
+                }
             }
         } elseif ($node instanceof Node\Expr\ConstFetch) {
             $resolvedName = $node->name->getAttribute('resolvedName')
@@ -1177,7 +1204,7 @@ abstract class Preprocessor extends CompilerBase
                 ?? $node->name;
             $constantName = $resolvedName->toString();
             if (!in_array(strtolower($constantName), ['true', 'false', 'null'], true)) {
-                $this->symbolCallInFile[$this->file][] = $this->getConstantDependencySymbol($constantName);
+                $this->recordSymbolUse($this->file, $this->getConstantDependencySymbol($constantName));
             }
         } elseif (($node instanceof Node\Expr\StaticCall
                 || $node instanceof Node\Expr\StaticPropertyFetch
@@ -1190,7 +1217,7 @@ abstract class Preprocessor extends CompilerBase
                 ?? $node->class;
             $className = $resolvedClass->toString();
             if ($className !== 'self' && $className !== 'static') {
-                $this->symbolCallInFile[$this->file][] = $this->getClassDependencySymbol($className);
+                $this->recordSymbolUse($this->file, $this->getClassDependencySymbol($className));
             }
         } elseif ($node instanceof Node\Expr\Instanceof_ && $node->class instanceof Node\Name) {
             $this->recordClassTypeDependency($node->class);
@@ -1214,16 +1241,11 @@ abstract class Preprocessor extends CompilerBase
                 if (!$variable instanceof Node\Expr\Variable || !is_string($variable->name)) {
                     continue;
                 }
-                $this->symbolCallInFile[$this->file][] = $this->getGlobalDependencySymbol(
+                $this->recordSymbolUse($this->file, $this->getGlobalDependencySymbol(
                     $this->escapeVarName($variable->name),
-                );
+                ));
             }
         }
-    }
-
-    private function deduplicateCurrentFileSymbolDependencies(): void
-    {
-        $this->symbolCallInFile[$this->file] = array_values(array_unique($this->symbolCallInFile[$this->file]));
     }
 
     protected function recordClassTypeDependency(?NodeAbstract $type): void
@@ -1235,9 +1257,9 @@ abstract class Preprocessor extends CompilerBase
             $resolvedName = $type->getAttribute('resolvedName')
                 ?? $type->getAttribute('namespacedName')
                 ?? $type;
-            $this->symbolCallInFile[$this->file][] = $this->getClassDependencySymbol(
+            $this->recordSymbolUse($this->file, $this->getClassDependencySymbol(
                 $resolvedName->toString(),
-            );
+            ));
             return;
         }
         if ($type instanceof Node\NullableType) {
@@ -1320,6 +1342,14 @@ abstract class Preprocessor extends CompilerBase
         $argInfo->typeKeyword = $typeKeyword;
         if (!$param->byRef) {
             return $type;
+        }
+
+        // Nullable object references retain the existing Zend reference ABI:
+        // aliases may replace the handle, so they cannot be fixed Object slots.
+        if ($this->getNullableObjectTypeNode($param->type) !== null
+            && !$this->isNativeObjectClass($class)) {
+            $argInfo->class = '';
+            return Type::REF;
         }
 
         // A precise scalar/string/array reference is represented by a C++ T&.
@@ -1455,7 +1485,7 @@ abstract class Preprocessor extends CompilerBase
             $argInfo->variadic = $param->variadic;
             $argInfo->property = $param->isPromoted();
             $argInfo->immutable = \TypePhp\Transform\CompileTimeAttribute::consume($param, 'Immutable');
-            if ($param->type === null || $param->type instanceof NullableType) {
+            if ($param->type === null || $this->typeDeclarationAllowsNull($param->type)) {
                 $argInfo->nullable = $argInfo->stdContainer === null && $argInfo->typedArray === null;
             }
             if (($param->byRef && $param->type !== null && !Type::isTypedRefType($type))
@@ -1484,6 +1514,7 @@ abstract class Preprocessor extends CompilerBase
             } elseif ($param->variadic) {
                 // A variadic parameter can be treated as an empty-array default value
                 $argInfo->default = '{}';
+                $argInfo->defaultType = Type::ARRAY;
                 $argInfo->defaultValue = new Node\Expr\Array_();
             }
             $functionDef->argInfoList[] = $argInfo;
@@ -1504,6 +1535,7 @@ abstract class Preprocessor extends CompilerBase
             : null;
         $argInfo->arrayInitPlan = $arrayInitPlan;
         if ($param->byRef) {
+            $argInfo->defaultType = Type::REF;
             if ($this->isEmptyArray($param->default)) {
                 $argInfo->default = 'php::getEmptyArrayRef()';
                 return;
@@ -1517,6 +1549,7 @@ abstract class Preprocessor extends CompilerBase
             return;
         }
         $argInfo->default = $arrayInitPlan?->expr ?? $this->parseParamDefaultValue($param->default);
+        $argInfo->defaultType = $this->getLoweredExpressionType($param->default);
     }
 
     protected function getFunctionDisplayName(FunctionDef $functionDef): string
@@ -1644,7 +1677,8 @@ abstract class Preprocessor extends CompilerBase
         }
         $functionDef->exported = !($this->classDef?->exported === false || $this->hasNoExportAttribute($v));
         $functionDef->returnClass = $class;
-        $functionDef->returnNullable = $nullableNativeReturn !== null;
+        $functionDef->returnNullable = $nullableNativeReturn !== null
+            || $this->typeDeclarationAllowsNull($v->returnType);
         $functionDef->returnTypeStr = $v->returnType === null
             ? ''
             : $this->typeCheckNodeToString($v->returnType);
@@ -1812,11 +1846,11 @@ abstract class Preprocessor extends CompilerBase
             ? $this->classDef->getNamespacedName(false) . '::' . $functionDef->name
             : $functionDef->getNamespacedName();
         $this->addFunction($name, $functionDef);
-        $this->symbolDeclInFile[$this->getNativeFunctionDependencySymbol($name)] = $this->file;
+        $this->registerSymbolDeclaration($this->file, $this->getNativeFunctionDependencySymbol($name));
         if (!$functionDef->method) {
-            $this->symbolDeclInFile[$this->getFunctionDependencySymbol(
+            $this->registerSymbolDeclaration($this->file, $this->getFunctionDependencySymbol(
                 $functionDef->getNamespacedName(),
-            )] = $this->file;
+            ));
         }
         if ($this->methodDef) {
             $this->methodDef->functionDef = $functionDef;
@@ -1841,7 +1875,7 @@ abstract class Preprocessor extends CompilerBase
             $flags = Modifiers::PUBLIC;
         }
         $classDependencySymbol = $this->getClassDependencySymbol($fullClassNameLower);
-        if (isset($this->symbolDeclInFile[$classDependencySymbol])) {
+        if ($this->getSymbolDeclarationFile($classDependencySymbol) !== null) {
             $this->fatalError($class, "Duplicate class `{$fullClassName}`");
         }
         // Dynamic properties are forbidden on readonly classes and enums.
@@ -1898,7 +1932,7 @@ abstract class Preprocessor extends CompilerBase
             $this->symbols->setParent($fullClassNameLower, $parentClassLower);
             $this->classSubClasses[$parentClassLower][] = $fullClassNameLower;
             if (!$this->isInternalClass($parentClassLower)) {
-                $this->symbolCallInFile[$this->file][] = $this->getClassDependencySymbol($parentClassLower);
+                $this->recordSymbolUse($this->file, $this->getClassDependencySymbol($parentClassLower));
             }
             $this->classDef->extends = $this->parentClass;
             // Whether it inherits from an internal class
@@ -1931,7 +1965,7 @@ abstract class Preprocessor extends CompilerBase
             $this->classDef->traitUseFunctions = $this->useFunctions;
             $this->classDef->traitUseConstants = $this->useConstants;
         }
-        $this->symbolDeclInFile[$classDependencySymbol] = $this->file;
+        $this->registerSymbolDeclaration($this->file, $classDependencySymbol);
 
         if ($class instanceof Node\Stmt\Class_) {
             $generatedPrinter = null;
@@ -2192,28 +2226,26 @@ abstract class Preprocessor extends CompilerBase
 
     protected function buildLiteralArrayInitPlan(Node\Expr\Array_ $defaultNode): ArrayInitPlan
     {
-        $localVarCount = count($this->context->localVars);
-        $beforeStmtCount = count($this->context->beforeStmtLines);
-        $afterStmtCount = count($this->context->afterStmtLines);
-        $expr = $this->parseIdentifier($defaultNode);
+        return $this->buildExpressionInitPlan($defaultNode);
+    }
+
+    protected function buildExpressionInitPlan(Node\Expr $defaultNode): ArrayInitPlan
+    {
+        [$expr, $newLocalVars, $newBeforeStmtLines, $newAfterStmtLines] = $this->context->captureInitializer(
+            fn() => $this->parseIdentifier($defaultNode),
+        );
 
         $init = '';
         $clean = '';
-        $newLocalVars = array_slice($this->context->localVars, $localVarCount, null, true);
-        $newBeforeStmtLines = array_slice($this->context->beforeStmtLines, $beforeStmtCount);
-        $newAfterStmtLines = array_slice($this->context->afterStmtLines, $afterStmtCount);
 
         if ($newLocalVars) {
             $init .= $this->genLocalVarDecl($newLocalVars);
-            $this->context->localVars = array_slice($this->context->localVars, 0, $localVarCount, true);
         }
         if ($newBeforeStmtLines) {
             $init .= implode(PHP_EOL, $newBeforeStmtLines) . PHP_EOL;
-            $this->context->beforeStmtLines = array_slice($this->context->beforeStmtLines, 0, $beforeStmtCount);
         }
         if ($newAfterStmtLines) {
             $clean .= implode(PHP_EOL, $newAfterStmtLines) . PHP_EOL;
-            $this->context->afterStmtLines = array_slice($this->context->afterStmtLines, 0, $afterStmtCount);
         }
 
         return new ArrayInitPlan($expr, $init, $clean);
@@ -2246,7 +2278,7 @@ abstract class Preprocessor extends CompilerBase
                 $type = match ($const->value->getType()) {
                     'Expr_Array' => Type::ARRAY,
                     'Scalar_String' => Type::STR,
-                    default => Type::VAR,
+                    default => $this->detectLiteralConstantType($const->value),
                 };
                 // `::class` is a compile-time magic constant that always yields a string,
                 // so a constant declared as `X = self::class` (or `Foo::class`) must be
@@ -2334,8 +2366,16 @@ abstract class Preprocessor extends CompilerBase
         $constInfo->valueExpr = $const->value;
         $constInfo->declaredType = $declaredType;
         $constInfo->codegenFinalized = $this->compilerPhase === self::PHASE_CONVERT;
+        if ($constInfo->codegenFinalized) {
+            $constInfo->loweredType = $this->getLoweredExpressionType($const->value)
+                ?? $this->detectLiteralConstantType($const->value);
+            // Structural dependency record: computed from the lowering context
+            // (temporary counter / captured prelude), not from the value text.
+            $constInfo->hasMaterializedTemporaries = $this->context->tmpVarIndex > 0
+                || $this->context->statements->hasBefore();
+        }
 
-        if ($constInfo->codegenFinalized && $this->context->beforeStmtLines) {
+        if ($constInfo->codegenFinalized && $this->context->statements->hasBefore()) {
             $arrayExpr = '';
             if ($this->context->localVars) {
                 $arrayExpr .= $this->genScopeVarDecl();
@@ -2384,19 +2424,7 @@ abstract class Preprocessor extends CompilerBase
         // validation (callable as an intersection/DNF member is rejected
         // there, ahead of the property-specific rule, matching Zend).
         [$type, $class] = $this->resolveTypeDecl($typeNode, self::DECL_TYPE_OF_PROPERTY);
-        // Nullable Zend objects use php::Var storage, but their single class
-        // declaration still provides the method signature needed to prepare
-        // by-reference arguments. Keep that metadata without narrowing the
-        // storage type or assuming the runtime value is non-null.
-        if ($typeNode instanceof NullableType && $typeNode->type instanceof Node\Name) {
-            [$nullableType, $nullableClass] = $this->resolveTypeDecl(
-                $typeNode->type,
-                self::DECL_TYPE_OF_PROPERTY,
-            );
-            if ($nullableType === Type::OBJECT) {
-                $class = $nullableClass;
-            }
-        }
+        $nullable = $nullable || $this->typeDeclarationAllowsNull($typeNode);
         // `callable` is a runtime-context type (a string or array may or may
         // not be callable depending on scope), so Zend forbids it in property
         // types entirely - bare, nullable, or as a union member.
@@ -2817,41 +2845,39 @@ abstract class Preprocessor extends CompilerBase
                 $this->fatalError($v, 'Native class readonly properties are not supported');
             }
         }
-        $oriCtx = $this->context;
-        $this->context = $this->classDef->propertyContext;
-        $nullable = $v->type instanceof NullableType;
+        $this->withFunctionContext($this->classDef->propertyContext, function () use ($v, $typedArray, $stdContainer): void {
+            $nullable = $v->type instanceof NullableType;
 
-        foreach ($v->props as $prop) {
-            $propName = $this->parseIdentifier($prop->name);
-            $propertyType = $v->type ?? ($typedArray !== null ? new Node\Identifier('array') : null);
-            if ($propertyType === null && $stdContainer !== null) {
-                $propertyType = new Node\Name('box');
-            }
-            $propDef = $this->addClassProperty($propName, $v->flags, $propertyType, $prop->default, $nullable, $v);
-            $propDef->typedArray = $typedArray;
-            $propDef->stdContainer = $stdContainer;
-            if ($this->classDef->nativeObject && $this->isNativeObjectForbiddenPropertyType($propDef)) {
-                $message = $propDef->type === Type::BOX
-                    ? 'Native class properties cannot use Box types'
-                    : 'Native class properties cannot use Std Container types';
-                $this->fatalError($v, $message);
-            }
-            $hookMetadata = $v->getAttribute(PropertyHookLowering::PROPERTY_ATTRIBUTE, []);
-            $propDef->virtual = (bool) ($hookMetadata['virtual'] ?? false);
-            foreach ($v->hooks as $hook) {
-                $kind = strtolower($hook->name->toString());
-                if ($kind === 'get') {
-                    if ($hook->byRef) {
-                        $this->fatalError($hook, 'Property get hooks returning by reference are not supported');
+            foreach ($v->props as $prop) {
+                $propName = $this->parseIdentifier($prop->name);
+                $propertyType = $v->type ?? ($typedArray !== null ? new Node\Identifier('array') : null);
+                if ($propertyType === null && $stdContainer !== null) {
+                    $propertyType = new Node\Name('box');
+                }
+                $propDef = $this->addClassProperty($propName, $v->flags, $propertyType, $prop->default, $nullable, $v);
+                $propDef->typedArray = $typedArray;
+                $propDef->stdContainer = $stdContainer;
+                if ($this->classDef->nativeObject && $this->isNativeObjectForbiddenPropertyType($propDef)) {
+                    $message = $propDef->type === Type::BOX
+                        ? 'Native class properties cannot use Box types'
+                        : 'Native class properties cannot use Std Container types';
+                    $this->fatalError($v, $message);
+                }
+                $hookMetadata = $v->getAttribute(PropertyHookLowering::PROPERTY_ATTRIBUTE, []);
+                $propDef->virtual = (bool) ($hookMetadata['virtual'] ?? false);
+                foreach ($v->hooks as $hook) {
+                    $kind = strtolower($hook->name->toString());
+                    if ($kind === 'get') {
+                        if ($hook->byRef) {
+                            $this->fatalError($hook, 'Property get hooks returning by reference are not supported');
+                        }
+                        $propDef->getter = PropertyHookLowering::getterName($propName);
+                    } elseif ($kind === 'set') {
+                        $propDef->setter = PropertyHookLowering::setterName($propName);
                     }
-                    $propDef->getter = PropertyHookLowering::getterName($propName);
-                } elseif ($kind === 'set') {
-                    $propDef->setter = PropertyHookLowering::setterName($propName);
                 }
             }
-        }
-
-        $this->context = $oriCtx;
+        });
     }
 
     /**
@@ -2960,6 +2986,16 @@ abstract class Preprocessor extends CompilerBase
         $this->assertNativeMagicMethodSupported($v, $name);
         $this->assertEnumMayIncludeMethod($v, $name);
         $flags = $this->parseModifiers($v->flags);
+        $keywordName = KeywordMethodNameNormalizer::canonicalName($name);
+        if ($this->classDef->methodsForTarget === '*'
+            && ($flags & Modifiers::PUBLIC)
+            && $keywordName !== null
+        ) {
+            $this->fatalError(
+                $v,
+                "Keyword extension method *::{$name}() conflicts with the builtin keyword method {$keywordName}()",
+            );
+        }
         $abstract = $flags & Modifiers::ABSTRACT;
         if ($class instanceof Node\Stmt\Enum_ && $abstract) {
             $enumName = $this->classDef->getNamespacedName(false);
@@ -3049,15 +3085,8 @@ abstract class Preprocessor extends CompilerBase
                 Type::VAR,
                 true,
             );
-        } elseif ($normalizedMethod === 'toarray') {
-            $this->assertKeywordConversionMethodSignature(
-                $v,
-                $this->classDef->getNamespacedName(false),
-                $name,
-                $this->methodDef->functionDef,
-                Type::ARRAY,
-                $this->classDef->nativeObject,
-            );
+        } else {
+            $this->assertCustomKeywordMethod($v, $this->classDef->getNamespacedName(false), $name, $flags, $this->methodDef->functionDef, $this->classDef->nativeObject);
         }
 
         $fullClassName = $this->getFullClassName();
@@ -3180,16 +3209,57 @@ abstract class Preprocessor extends CompilerBase
         }
     }
 
+    /**
+     * A class may implement a keyword conversion method itself, but never
+     * change its contract: public, non-static, no parameters and the exact
+     * return type of the keyword.
+     */
+    private function assertCustomKeywordMethod(
+        Node\Stmt\ClassMethod $method,
+        string $class,
+        string $name,
+        int $flags,
+        FunctionDef $function,
+        bool $nativeClass,
+    ): void {
+        $keyword = KeywordMethodNameNormalizer::canonicalName($name);
+        if ($keyword === null || !isset(self::KEYWORD_METHOD_CUSTOMIZABLE[$keyword])) {
+            return;
+        }
+        if ($flags & Modifiers::STATIC) {
+            $this->fatalError($method, "Keyword method `{$class}::{$name}()` must not be static");
+        }
+        if (!($flags & Modifiers::PUBLIC)) {
+            $this->fatalError($method, "Keyword method `{$class}::{$name}()` must be public");
+        }
+        $this->assertKeywordConversionMethodSignature(
+            $method,
+            $class,
+            $name,
+            $function,
+            self::KEYWORD_METHOD_MAP[$keyword],
+            $nativeClass,
+        );
+    }
+
     private function assertKeywordMethodMayBeDeclared(
         Node\Stmt\ClassMethod $method,
         string $name,
         bool $nativeClass,
     ): void {
         $normalized = strtolower($name);
-        if ($normalized !== 'toany' && $normalized !== 'toref') {
+        // toInt/toFloat/toString/toBool/toArray may be implemented by a class
+        // with the exact keyword signature (assertCustomKeywordMethod).
+        if (!in_array($normalized, [
+            'toany', 'toref', 'instanceof', 'toobject', 'tostdlist', 'tostddict',
+            'tostream', 'tobigint', 'tobigfloat', 'todecimal',
+        ], true)) {
             return;
         }
-        if ($nativeClass && $normalized === 'toany') {
+        // A Native class supplies the explicit conversion for these keywords
+        // (resolved and validated at the call site).
+        $nativeConversions = $normalized !== 'toref' && $normalized !== 'instanceof';
+        if ($nativeClass && $nativeConversions) {
             return;
         }
 
@@ -3257,16 +3327,16 @@ abstract class Preprocessor extends CompilerBase
                 $this->interfaceDef->extends = $parentName;
             }
             if (!$this->isInternalInterface($parentName)) {
-                $this->symbolCallInFile[$this->file][] = $this->getClassDependencySymbol($parentName);
+                $this->recordSymbolUse($this->file, $this->getClassDependencySymbol($parentName));
             }
         }
 
         $interfaceDependencySymbol = $this->getClassDependencySymbol($interfaceNameLower);
-        if (isset($this->symbolDeclInFile[$interfaceDependencySymbol])) {
+        if ($this->getSymbolDeclarationFile($interfaceDependencySymbol) !== null) {
             $this->fatalError($v, "Duplicate interface `{$interfaceName}`");
         }
 
-        $this->symbolDeclInFile[$interfaceDependencySymbol] = $this->file;
+        $this->registerSymbolDeclaration($this->file, $interfaceDependencySymbol);
         $this->symbols->putInterface($this->escapeClass($interfaceName), $this->interfaceDef);
         $this->interfacesDefineInFile[$interfaceName] = $this->interfaceDef;
 
@@ -3294,7 +3364,7 @@ abstract class Preprocessor extends CompilerBase
                         $type = match ($const->value->getType()) {
                             'Expr_Array' => Type::ARRAY,
                             'Scalar_String' => Type::STR,
-                            default => Type::VAR,
+                            default => $this->detectLiteralConstantType($const->value),
                         };
                     }
                     if ($this->interfaceDef->hasConstant($constName)) {
@@ -3331,16 +3401,14 @@ abstract class Preprocessor extends CompilerBase
                 $methodDef->node = $stmt;
                 $methodDef->functionDef = $this->parseFunctionDecl($stmt);
                 $methodDef->functionDef->method = true;
-                if (strtolower($methodName) === 'toarray') {
-                    $this->assertKeywordConversionMethodSignature(
-                        $stmt,
-                        $this->interfaceDef->getNamespacedName(false),
-                        $methodName,
-                        $methodDef->functionDef,
-                        Type::ARRAY,
-                        false,
-                    );
-                }
+                $this->assertCustomKeywordMethod(
+                    $stmt,
+                    $this->interfaceDef->getNamespacedName(false),
+                    $methodName,
+                    $methodDef->flags,
+                    $methodDef->functionDef,
+                    false,
+                );
                 $this->interfaceDef->addMethod($methodDef);
                 $this->resetMethod();
                 $this->resetFunction();
@@ -3534,7 +3602,7 @@ abstract class Preprocessor extends CompilerBase
             $traitName = $this->getNamespacedClassName($this->parseIdentifier($trait));
             $this->classDef->usedTraits[] = $traitName;
             if (!$this->isInternalClass($traitName)) {
-                $this->symbolCallInFile[$this->file][] = $this->getClassDependencySymbol($traitName);
+                $this->recordSymbolUse($this->file, $this->getClassDependencySymbol($traitName));
             }
         }
         foreach ($aliases as $fullMethodName => $aliasList) {

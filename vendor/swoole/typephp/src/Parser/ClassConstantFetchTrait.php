@@ -9,8 +9,10 @@ namespace TypePhp\Parser;
 
 use TypePhp\Type;
 
+use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\NodeAbstract;
+use TypePhp\Entity\ClassDef;
 use TypePhp\Generator\Symbol;
 use TypePhp\Resolver\Reflection;
 
@@ -93,6 +95,7 @@ trait ClassConstantFetchTrait
 
     protected function parseClassConstFetch(Expr\ClassConstFetch $expr): string
     {
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::VAR);
         if (!$this->isNameExpr($expr->class)) {
             $this->assertNotNativeObjectDynamicClassTarget($expr->class, $expr);
         }
@@ -139,6 +142,7 @@ trait ClassConstantFetchTrait
                 $this->fatalError($expr, "The 'static' keyword can only be used as the class name in class methods");
             }
             if ($const === 'class') {
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::STR);
                 return $this->getCalledClassExpr();
             } else {
                 return Symbol::constant() . '(' . $this->getCalledCeExpr() . ', ' . $this->getLiteralString($const) . ')';
@@ -150,23 +154,35 @@ trait ClassConstantFetchTrait
         }
         if ($const === 'class') {
             if ($self or $this->isNameExpr($expr->class)) {
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::STR);
                 return $this->getLiteralString($class);
             }
         }
         if (($self or $this->isNameExpr($expr->class)) and $this->isIdExpr($expr->name)) {
             if ($this->hasClass($class)) {
                 $classDef = $this->getClass($class);
-                if ($classDef->enum) {
+                // zend_enum_get_case() assumes an existing case. Ordinary
+                // enum constants must use normal constant resolution instead.
+                // Unit enum cases have null values, so isset() is insufficient.
+                if ($classDef->enum && array_key_exists($const, $classDef->enumCases)) {
+                    $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::OBJECT);
                     $ce = $this->getClassEntryPtr($class);
                     return 'php::getEnumCase(' . $ce . ', ' . $this->getLiteralString($const) . ')';
                 }
+                if ($classDef->enum && !$this->hasDeclaredEnumConstant($classDef, $const)) {
+                    $this->fatalError($expr, "Class constant `{$class}::{$const}` not found");
+                }
                 $nativeConst = $this->findNativeClassConst($expr, $class, $const);
                 if ($nativeConst) {
+                    $constant = $expr->getAttribute('nativeConst');
+                    $expr->setAttribute(self::ATTR_LOWERED_TYPE, $constant?->loweredType);
                     return $nativeConst;
                 }
             }
             $internalConst = $this->getInternalScalarClassConstant($class, $const);
             if ($internalConst !== null) {
+                $value = $internalConst[0];
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, $this->getTypeFromZendType(gettype($value)));
                 return $this->genInternalScalarConstantValue($internalConst[0]);
             }
             $ce = $this->getClassEntryPtr($class);
@@ -175,6 +191,51 @@ trait ClassConstantFetchTrait
         $name = $class . '::' . $const;
         $name = $this->getLiteralString($name);
         return Symbol::constant() . '(' . $name . ')';
+    }
+
+    /** Query the same inline gate as lowering, without evaluating user code. */
+    protected function detectStaticClassConstantStorageType(Expr\ClassConstFetch $expr): string
+    {
+        if (!$expr->class instanceof Node\Name || !$expr->name instanceof Node\Identifier) {
+            return Type::VAR;
+        }
+        $class = $this->parseIdentifier($expr->class);
+        if ($class === 'static') {
+            return Type::VAR;
+        }
+        if ($class === 'self' || $class === 'this_') {
+            $class = '\\' . $this->getFullClassName();
+        } elseif ($class === 'parent') {
+            if (!$this->classDef || !$this->classDef->extends) {
+                return Type::VAR;
+            }
+            $class = '\\' . $this->classDef->extends;
+        }
+        $class = $this->getNamespacedClassName($class);
+        if (!$this->findNativeClassConst($expr, $class, $expr->name->toString())) {
+            return Type::VAR;
+        }
+        $constant = $expr->getAttribute('nativeConst');
+        $type = $constant?->loweredType;
+        return in_array($type, [Type::INT, Type::FLOAT, Type::BOOL, Type::STR], true) ? $type : Type::VAR;
+    }
+
+    private function hasDeclaredEnumConstant(ClassDef $class, string $name): bool
+    {
+        if ($class->hasConstant($name)) {
+            return true;
+        }
+        // Existence must not depend on whether a value can be inlined. Enum
+        // constants may also be inherited from implemented interfaces.
+        foreach ($this->getClassImplementedInterfaces($class) as $interface) {
+            if ($this->hasInterface($interface) && $this->getInterface($interface)->hasConstant($name)) {
+                return true;
+            }
+            if ($this->isInternalInterface($interface) && Reflection::getClass($interface)?->hasConstant($name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     protected function parseDynamicClassConstFetch(Expr\ClassConstFetch $expr): string
@@ -268,7 +329,7 @@ trait ClassConstantFetchTrait
         [$value, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr);
         $tmpVar = $this->addTmpVar(Type::VAR);
         $this->appendCapturedStmtLinesToContext($beforeStmts);
-        $this->context->beforeStmtLines[] = $tmpVar . ' = ' . $value . ';';
+        $this->addBeforeStmtLine($tmpVar . ' = ' . $value . ';');
         $this->appendCapturedStmtLinesToContext($afterStmts);
         return $tmpVar;
     }

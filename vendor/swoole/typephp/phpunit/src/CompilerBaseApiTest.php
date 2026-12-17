@@ -9,7 +9,10 @@
 namespace TypePhp\Tests;
 
 use PHPUnit\Framework\TestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
+use TypePhp\Build\CompilerRuntime;
 use TypePhp\Build\PhpBuilderConfiguration;
+use TypePhp\Build\SapiExtensionRequirements;
 use TypePhp\CompilerBase;
 use TypePhp\CompilerTest;
 use TypePhp\Exception\TestError;
@@ -398,18 +401,14 @@ PHP);
 
     public function testNumericStringIdentifiersGenerateSourceCodeStrings(): void
     {
-        $this->assertSame(
-            (string) floatval('0.2'),
-            $this->invokeMethod('parseNumericIdentifier', new \PhpParser\Node\Scalar\String_('0.2'))
-        );
-        $this->assertSame(
-            '42',
-            $this->invokeMethod('parseNumericIdentifier', new \PhpParser\Node\Scalar\String_('42'))
-        );
-        $this->assertSame(
-            '0',
-            $this->invokeMethod('parseNumericIdentifier', new \PhpParser\Node\Scalar\String_('0'))
-        );
+        foreach (['0.2', '42', '0', '1e2', '-9223372036854775808', 'not numeric'] as $value) {
+            $expr = new \PhpParser\Node\Scalar\String_($value);
+            $this->assertSame(Type::STR, $this->invokeMethod('detectTypeOfExpr', $expr));
+            $this->assertSame(
+                $this->invokeMethod('parseIdentifier', $expr),
+                $this->invokeMethod('parseNumericIdentifier', $expr),
+            );
+        }
     }
 
     public function testWindowsIntegerLiteralSuffixForInternalConstants(): void
@@ -491,6 +490,56 @@ PHP);
         );
 
         $this->assertSame('php::Str{ZEND_STRL("runtime")}.str()', $code);
+    }
+
+    public function testEmptyStringsBypassTheLiteralTableInBothModes(): void
+    {
+        foreach ([false, true] as $noLiteralStrings) {
+            $this->setPropertyValue('noLiteralStrings', $noLiteralStrings);
+            foreach ([false, true] as $inline) {
+                $expr = new \PhpParser\Node\Scalar\String_('');
+                if ($inline) {
+                    $expr->setAttribute('noLiteralString', true);
+                }
+                $this->assertSame('php::empty_string', $this->invokeMethod('parseScalar', $expr));
+                $this->assertSame(Type::STR, $this->invokeMethod('getLoweredExpressionType', $expr));
+            }
+            $this->assertSame(
+                'php::empty_string.str()',
+                $this->invokeMethod('parseArrayKey', new \PhpParser\Node\Scalar\String_('')),
+            );
+            $this->assertArrayNotHasKey('', $this->getPropertyValue('literalStrings'));
+        }
+    }
+
+    public function testEmptyMagicConstantsUseStringStorage(): void
+    {
+        $this->setPropertyValue('context', new \TypePhp\Context\FunctionContext());
+        foreach ([false, true] as $noLiteralStrings) {
+            $this->setPropertyValue('noLiteralStrings', $noLiteralStrings);
+            foreach ([
+                new \PhpParser\Node\Scalar\MagicConst\Namespace_(),
+                new \PhpParser\Node\Scalar\MagicConst\Function_(),
+                new \PhpParser\Node\Scalar\MagicConst\Method(),
+                new \PhpParser\Node\Scalar\MagicConst\Property(),
+            ] as $expr) {
+                $this->assertSame('php::empty_string', $this->invokeMethod('parseMagicConst', $expr));
+                $this->assertSame(Type::STR, $this->invokeMethod('getLoweredExpressionType', $expr));
+            }
+        }
+    }
+
+    public function testEmptyInternalConstantUsesStringStorage(): void
+    {
+        $constants = $this->getPropertyValue('internalConstants');
+        $constants['AOT_EMPTY_INTERNAL_STRING'] = '';
+        $this->setPropertyValue('internalConstants', $constants);
+        foreach ([false, true] as $noLiteralStrings) {
+            $this->setPropertyValue('noLiteralStrings', $noLiteralStrings);
+            $expr = new \PhpParser\Node\Expr\ConstFetch(new \PhpParser\Node\Name('AOT_EMPTY_INTERNAL_STRING'));
+            $this->assertSame('php::empty_string', $this->invokeMethod('parseConstFetch', $expr));
+            $this->assertSame(Type::STR, $this->invokeMethod('getLoweredExpressionType', $expr));
+        }
     }
 
     public function testDynamicallyDefinedConstantsAreNotInternalConstants(): void
@@ -813,7 +862,7 @@ YAML);
         );
     }
 
-    public function testInternalSymbolExtensionsAreDetectedAsModuleDependencies(): void
+    public function testInternalSymbolExtensionsOnlyAffectPhpBuilderSourceSelection(): void
     {
         if (!extension_loaded('mbstring')) {
             $this->markTestSkipped('mbstring extension is not available');
@@ -852,11 +901,104 @@ PHP);
         $extension = file_get_contents($this->compiler->genExtension());
 
         $this->assertStringContainsString('php::toInt(php::call(', implode("\n", $generatedSources));
-        $this->assertSame(1, substr_count($extension, 'ZEND_MOD_REQUIRED("MBSTRING")'));
-        $this->assertStringContainsString('ZEND_MOD_REQUIRED("Core")', $extension);
-        $this->assertStringContainsString('ZEND_MOD_REQUIRED("date")', $extension);
-        $this->assertStringContainsString('ZEND_MOD_REQUIRED("Reflection")', $extension);
-        $this->assertStringNotContainsString('ZEND_MOD_REQUIRED("mbstring")', $extension);
+        $this->assertStringContainsString(
+            "static const zend_module_dep typephp_app_module_deps[] = {\n"
+            . "    ZEND_MOD_REQUIRED(\"MBSTRING\")\n"
+            . "    ZEND_MOD_END\n"
+            . '};',
+            $extension,
+        );
+        $this->assertSame(1, substr_count($extension, 'ZEND_MOD_REQUIRED('));
+
+        $sourceExtensions = $this->invokeMethod('resolvePhpBuilderExtensions');
+        $this->assertContains('MBSTRING', $sourceExtensions);
+        $this->assertContains('Core', $sourceExtensions);
+        $this->assertContains('date', $sourceExtensions);
+        $this->assertContains('Reflection', $sourceExtensions);
+        $this->assertNotContains('mbstring', $sourceExtensions);
+    }
+
+    public static function moduleDependencyBuildModes(): array
+    {
+        return [
+            'bin, absent ext-deps' => [CompilerBase::BUILD_MODE_BIN, false, ''],
+            'bin, empty ext-deps' => [CompilerBase::BUILD_MODE_BIN, false, 'ext-deps: []'],
+            'lib' => [CompilerBase::BUILD_MODE_LIB, false, ''],
+            'ext' => [CompilerBase::BUILD_MODE_EXT, false, ''],
+            'nano' => [CompilerBase::BUILD_MODE_BIN, true, ''],
+        ];
+    }
+
+    #[DataProvider('moduleDependencyBuildModes')]
+    public function testSourceAndComposerDoNotAddModuleDependencies(string $mode, bool $nano, string $dependencies): void
+    {
+        global $translator;
+        $translator = $this->compiler;
+        $this->compiler->setBuildMode($mode);
+        $this->setPropertyValue('nanoMode', $nano);
+        $projectFile = $this->createProjectFile(<<<YAML
+sources:
+  - main.php
+embedded-files:
+  - vendor
+{$dependencies}
+YAML);
+        mkdir(dirname($projectFile) . '/vendor');
+        file_put_contents(dirname($projectFile) . '/composer.json', json_encode([
+            'require' => ['ext-phpy' => '*', 'ext-curl' => '*'],
+        ]));
+        file_put_contents(dirname($projectFile) . '/vendor/autoload.php', '<?php return null;');
+        file_put_contents(dirname($projectFile) . '/main.php', <<<'PHP'
+<?php
+function main(): void
+{
+    strlen('typephp');
+    DateTimeInterface::ATOM;
+    new ReflectionClass(stdClass::class);
+}
+PHP);
+        $files = $this->invokeMethod('parseProjectYaml', $projectFile);
+        $this->compiler->addFiles($files);
+        foreach ($files as $file) {
+            $this->compiler->prepareFile($file);
+            $this->compiler->convertFile($file);
+        }
+
+        $extension = file_get_contents($this->compiler->genExtension());
+
+        $this->assertStringContainsString(
+            "zend_module_entry typephp_app_module_entry = {\n    STANDARD_MODULE_HEADER,",
+            $extension,
+        );
+        $this->assertStringNotContainsString('zend_module_dep ', $extension);
+        $this->assertStringNotContainsString('ZEND_MOD_REQUIRED(', $extension);
+        $this->assertSame([], $this->compiler->getExtensionDependencies());
+        $this->assertSame(
+            ['curl', 'phpy'],
+            SapiExtensionRequirements::fromEmbeddedVendorFiles(
+                $this->getPropertyValue('embeddedFiles'),
+            ),
+        );
+    }
+
+    public function testOptionalPhpyScannerDoesNotRequirePhpyAtModuleStartup(): void
+    {
+        if (!extension_loaded('phpy')) {
+            $this->markTestSkipped('phpy is needed to reproduce extension ownership detection');
+        }
+
+        global $translator;
+        $translator = $this->compiler;
+        $this->compiler->setBuildMode(CompilerBase::BUILD_MODE_EXT);
+        $file = dirname(__DIR__, 2) . '/src/PythonTools/IdeHelper/PhpyModuleScanner.php';
+        $this->compiler->addFiles([$file]);
+        $this->compiler->prepareFile($file);
+        $this->compiler->convertFile($file);
+
+        $extension = file_get_contents($this->compiler->genExtension());
+
+        $this->assertStringNotContainsString('zend_module_dep ', $extension);
+        $this->assertContains('phpy', $this->invokeMethod('resolvePhpBuilderExtensions'));
     }
 
     public function testParseProjectYamlSupportsCustomFilenameAndRelativeBuildDir(): void
@@ -993,6 +1135,100 @@ YAML, 'myproject.yml', 'examples/tetris-sdl');
         $this->assertTrue($this->compiler->isPhpBuilderBuild());
         $this->assertFalse($this->compiler->isSapiBuild());
         $this->assertTrue($this->compiler->isBuildModeBin());
+        $this->assertSame(PHP_ZTS, $this->getPropertyValue('phpBuilderZts'));
+        $this->assertSame(PHP_DEBUG, $this->getPropertyValue('phpBuilderDebug'));
+    }
+
+    public function testPhpBuilderStoresExplicitRuntimeFlags(): void
+    {
+        $this->invokeMethod('configurePhpBuilder', PhpBuilderConfiguration::fromYaml([
+            'zts' => !PHP_ZTS,
+            'debug' => !PHP_DEBUG,
+        ]));
+
+        $this->assertSame(!PHP_ZTS, $this->getPropertyValue('phpBuilderZts'));
+        $this->assertSame(!PHP_DEBUG, $this->getPropertyValue('phpBuilderDebug'));
+    }
+
+    #[DataProvider('incompatiblePhpBuilderRuntimes')]
+    public function testPhpBuilderRejectsIncompatibleConfigurationBeforeBuilding(
+        bool $sourceEntry,
+        string $version,
+        bool $zts,
+        bool $debug,
+        string $diagnostic,
+    ): void {
+        $this->setPropertyValue('compilerRuntime', $sourceEntry
+            ? CompilerRuntime::source($this->testDir, PHP_BINARY)
+            : CompilerRuntime::nativeAt($this->testDir, PHP_BINARY));
+        $this->compiler->setPhpVersion($version);
+        $this->invokeMethod('configurePhpBuilder', PhpBuilderConfiguration::fromYaml([
+            'zts' => $zts,
+            'debug' => $debug,
+        ]));
+
+        $this->expectException(TestError::class);
+        $this->expectExceptionMessage('`php-builder` must match the compiler runtime: ' . $diagnostic);
+        $this->invokeMethod('preparePhpBuilderEnvironment');
+    }
+
+    public static function incompatiblePhpBuilderRuntimes(): array
+    {
+        $minor = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+        $otherMinor = PHP_MINOR_VERSION === 4 ? '8.5' : '8.4';
+        $cases = [];
+        foreach ([false, true] as $sourceEntry) {
+            $cases[] = [$sourceEntry, $otherMinor, PHP_ZTS, PHP_DEBUG,
+                "PHP major/minor (compiler: {$minor}, target: {$otherMinor})"];
+            $cases[] = [$sourceEntry, $minor, !PHP_ZTS, PHP_DEBUG,
+                'ZTS (compiler: ' . (PHP_ZTS ? 'on' : 'off') . ', target: ' . (PHP_ZTS ? 'off' : 'on') . ')'];
+            $cases[] = [$sourceEntry, $minor, PHP_ZTS, !PHP_DEBUG,
+                'DEBUG (compiler: ' . (PHP_DEBUG ? 'on' : 'off') . ', target: ' . (PHP_DEBUG ? 'off' : 'on') . ')'];
+        }
+        return $cases;
+    }
+
+    public function testPhpBuilderMatchingRuntimeDoesNotWarn(): void
+    {
+        $climate = $this->getPropertyValue('climate');
+        $climate->output->defaultTo('buffer');
+
+        $this->invokeMethod('validatePhpBuilderRuntimeSignature', [
+            'php' => PHP_VERSION,
+            'zts' => PHP_ZTS,
+            'debug' => PHP_DEBUG,
+        ]);
+
+        $this->assertSame('', $climate->output->get('buffer')->get());
+    }
+
+    public function testPhpBuilderReleaseMismatchOnlyWarnsAndKeepsCompilerConstants(): void
+    {
+        $climate = $this->getPropertyValue('climate');
+        $climate->output->defaultTo('buffer');
+        $targetVersion = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . '.' . (PHP_RELEASE_VERSION + 1);
+
+        $this->invokeMethod('validatePhpBuilderRuntimeSignature', [
+            'php' => $targetVersion,
+            'zts' => PHP_ZTS,
+            'debug' => PHP_DEBUG,
+        ]);
+
+        $output = $climate->output->get('buffer')->get();
+        $this->assertStringContainsString('Warning: php-builder PHP release version ' . $targetVersion, $output);
+        $this->assertStringContainsString('differs from compiler PHP ' . PHP_VERSION . '; continuing.', $output);
+        $this->assertSame(PHP_VERSION, $this->getPropertyValue('internalConstants')['PHP_VERSION']);
+    }
+
+    public function testPhpBuilderRechecksTheActualRuntimeSignature(): void
+    {
+        $this->expectException(TestError::class);
+        $this->expectExceptionMessage('ZTS (compiler:');
+        $this->invokeMethod('validatePhpBuilderRuntimeSignature', [
+            'php' => PHP_VERSION,
+            'zts' => !PHP_ZTS,
+            'debug' => PHP_DEBUG,
+        ]);
     }
 
     public function testCliSapiRequiresPhpBuilder(): void
@@ -1759,6 +1995,16 @@ YAML);
         $this->assertArrayNotHasKey('precompiled_header', $options->toArray());
         $this->assertFalse($this->compiler->hasMiscObjectFileCache($entry));
 
+        // Composer's source package may differ from PHPX_HOME (for example,
+        // separate NTS and ZTS SDK installations).
+        $composerEntry = '/composer/vendor/swoole/phpx/src/typephp/typephp_main_nano.cc';
+        $this->setPropertyValue('nanoRuntimeSources', [$composerEntry => true]);
+        $composerOptions = $this->invokeMethod('getSourceCompileCommandOptions', $composerEntry, null);
+        $this->assertContains('TYPEPHP_PROJECT_NAME=nano_module_accessor', $composerOptions['user_defines']);
+        $this->assertContains('TYPEPHP_RUNTIME_EXPORTS=1', $composerOptions['user_defines']);
+        $this->assertArrayNotHasKey('forced_include', $composerOptions->toArray());
+        $this->assertArrayNotHasKey('precompiled_header', $composerOptions->toArray());
+
         $nanoCore = dirname($phpxDir) . '/php-nano/src/core.cpp';
         $this->setPropertyValue('nanoRuntimeSources', [$nanoCore => true]);
         $coreOptions = $this->invokeMethod('getSourceCompileCommandOptions', $nanoCore, null);
@@ -1904,8 +2150,9 @@ YAML);
                 $mode,
             );
             $this->assertMatchesRegularExpression(
-                '/PHP_RSHUTDOWN_FUNCTION\([^)]*\)\s*\{\s*'
+                '/PHP_RSHUTDOWN_FUNCTION\([^)]*\)\s*\{.*?'
                     . 'php::request_shutdown\(\);\s*'
+                    . 'module_clean\(\);\s*'
                     . 'delete php_request_cache;\s*'
                     . 'php_request_cache = nullptr;/s',
                 $extension,
@@ -1928,6 +2175,40 @@ YAML);
                 $this->assertStringNotContainsString('php_embed_get_module', $extension, $mode);
             }
         }
+    }
+
+    public function testImportedLibrariesHaveBalancedRequestLifecycleHooks(): void
+    {
+        global $translator;
+        $translator = $this->compiler;
+        $this->compiler->setBuildMode(CompilerBase::BUILD_MODE_EXT);
+        $this->setPropertyValue('externalImportStubFiles', [
+            $this->testDir . '/beta.stub.php' => true,
+            $this->testDir . '/alpha.stub.php' => true,
+        ]);
+
+        $extension = file_get_contents($this->compiler->genExtension());
+
+        $this->assertStringContainsString(
+            'extern "C" TYPEPHP_SYMBOL_IMPORT zend_result typephp_alpha_library_request_startup();',
+            $extension,
+        );
+        $this->assertStringContainsString(
+            'if (typephp_beta_library_request_startup() != SUCCESS) {',
+            $extension,
+        );
+        $this->assertMatchesRegularExpression(
+            '/if \(typephp_beta_library_request_startup\(\) != SUCCESS\) \{\s*'
+                . 'php::request_shutdown\(\);\s*'
+                . 'typephp_alpha_library_request_shutdown\(\);\s*delete php_request_cache;/s',
+            $extension,
+        );
+        $this->assertMatchesRegularExpression(
+            '/PHP_RSHUTDOWN_FUNCTION.*?module_clean\(\);\s*'
+                . 'typephp_beta_library_request_shutdown\(\);\s*'
+                . 'typephp_alpha_library_request_shutdown\(\);\s*delete php_request_cache;/s',
+            $extension,
+        );
     }
 
     public function testFunctionPointerCacheRejectsClassMethodNames(): void
@@ -2048,8 +2329,8 @@ YAML);
         $dataHeaderFile = $this->testDir . '/php_abi_defaults_data_decl.h';
         $this->compiler->genDataDeclarations($dataHeaderFile);
         $dataHeader = file_get_contents($dataHeaderFile);
-        $this->assertStringContainsString('extern php::Var _const_var_EXPORTED_ABI_INT;', $dataHeader);
-        $this->assertStringContainsString('extern php::Var _const_var_EXPORTED_ABI_STRING;', $dataHeader);
+        $this->assertStringContainsString('extern php::Int _const_var_EXPORTED_ABI_INT;', $dataHeader);
+        $this->assertStringContainsString('extern php::Str _const_var_EXPORTED_ABI_STRING;', $dataHeader);
         $this->assertStringContainsString('extern php::Var _const_var_EXPORTED_ABI_ARRAY;', $dataHeader);
         $this->assertStringContainsString(
             'ZEND_ATTRIBUTE_CONST php::Str &get_str(uint32_t index) noexcept;',
@@ -2068,7 +2349,50 @@ YAML);
         $this->assertStringNotContainsString('ZVAL_NULL(_literal_strings[', $extension);
         $this->assertStringContainsString('php::Str &get_str(uint32_t index) noexcept {', $extension);
         $this->assertStringContainsString('return get_str(', $extension);
+        $this->assertStringNotContainsString('php::toString(get_str(', $extension);
+        $this->assertMatchesRegularExpression(
+            '/php::Str php_exported_defaults_arg_0_default_value\(\) \{\s*return get_str\(\d+\);/',
+            $extension,
+        );
         $this->assertStringContainsString('php::Array php_exported_variadic_arg_0_default_value() {', $extension);
+
+        $defaults = $this->invokeMethod('getFunction', 'exported_storage_defaults')->argInfoList;
+        $this->assertSame(Type::STR, $defaults[0]->defaultType);
+        $this->assertSame(Type::STR, $defaults[1]->defaultType);
+        $this->assertSame(Type::STR, $defaults[2]->defaultType);
+        $this->assertSame(Type::STR, $defaults[3]->defaultType);
+        $this->assertSame(Type::VAR, $defaults[4]->defaultType);
+        $this->assertSame(Type::STR, $defaults[5]->defaultType);
+        $this->assertSame(Type::STR, $defaults[6]->defaultType);
+        $this->assertStringContainsString('return _const_var_EXPORTED_ABI_STRING;', $extension);
+        $this->assertMatchesRegularExpression(
+            '/php::Str php_exported_storage_defaults_arg_2_default_value\(\) \{\s*return php::concat\(/',
+            $extension,
+        );
+        $this->assertMatchesRegularExpression(
+            '/php::Int php_exported_storage_defaults_arg_4_default_value\(\) \{\s*return php::toInt\(/',
+            $extension,
+        );
+    }
+
+    public function testInlineStringDefaultUsesAstStorageType(): void
+    {
+        global $translator;
+        $translator = $this->compiler;
+        $this->setPropertyValue('buildMode', CompilerBase::BUILD_MODE_LIB);
+        $this->compiler->setTargetName('inline_defaults');
+
+        $testFile = TYPEPHP_ROOT_PATH . '/phpunit/code/compiler_api/default_argument_abi.stub.php';
+        $this->compiler->addFiles([$testFile]);
+        $this->compiler->prepareFile($testFile);
+        $defaults = $this->invokeMethod('getFunction', 'exported_storage_defaults')->argInfoList;
+        $defaults[0]->defaultExpr->setAttribute('noLiteralString', true);
+        $this->compiler->convertFile($testFile);
+        $extension = file_get_contents($this->compiler->genExtension());
+
+        $this->assertSame(Type::STR, $defaults[0]->defaultType);
+        $this->assertStringContainsString('return php::Str{ZEND_STRL("hello")};', $extension);
+        $this->assertStringNotContainsString('php::toString(php::Str{', $extension);
     }
 
     public function testExternalImportStubFunctionsAreAlwaysImported(): void

@@ -2,6 +2,10 @@
 
 本教程全面介绍 AOT 编译器的**通用方法（Universal Methods）**系统——一种在原生类型上通过 `$value->method()` 语法进行零开销方法调用的机制。
 
+> ⚠️ **编译器强依赖**：当前 TypePHP 编译器对 `toArray`、`toInt`、`toFloat` 等关键词方法是强依赖，只有依靠这些方法才能建立类型系统，因此它们由编译器内置，**其类型契约无法在 PHP 代码层被更改**。典型例子：编译器看到 `toArray()` 就知道表达式一定是 `php::Array` 类型。
+>
+> 由 TypePHP 编译的 class 仍可自行实现 `toInt`、`toFloat`、`toString`、`toBool`、`toArray`，但声明必须是 `public`、非 static、无参数，且返回类型与关键词完全一致（不可为 nullable、不可按引用返回），否则编译报错（interface、trait 同样适用）。当接收者的静态类（或其父类/接口）声明了此类方法时，调用按普通方法处理，优先于内置转换；`toString()` 的顺序为 `toString()`、`__toString()`、默认转换。`mixed`/`any`/`object` 接收者会在运行时检查：对象调用其同名方法（并校验签名，不符则抛出 Error），其他值（含 `null`）仍直接走默认转换。其余关键词方法（`toAny`、`toRef`、`toObject`、`instanceOf`、`toStdList`、`toStdDict`、`toStream`、`toBigInt`、`toBigFloat`、`toDecimal`）仍为保留名：普通 class 不可声明（Native class 的显式转换方法不受影响）。
+
 ## 目录
 
 1. [什么是通用方法](#1-什么是通用方法)
@@ -64,6 +68,8 @@ echo $big->mul(2)->toString();  // → "24691357802469135780"
 3. **参数校验**：检查参数个数是否在 `min_args` ~ `max_args` 范围内
 4. **代码生成**：根据 handler 类型生成对应的 C/C++ 调用代码
 
+与 PHP 一致，方法名不区分大小写：`$x->TOARRAY()` 就是关键词方法 `toArray()`，`$s->STARTSWITH('a')` 就是 `startsWith()`，`MethodsFor` 扩展方法（包括 `*` 关键词扩展）也按同样规则匹配。`MethodsFor('*')` 提供者不能声明与内置关键词方法同名（`toInt`、`toArray`、`instanceOf` 等）的 public 方法，否则编译报错。静态书写的方法名会在查找前被规范化；动态方法名（`$x->$name()`）是运行时调用，不会解析为关键词方法。
+
 ### 2.2 Handler 类型
 
 通用方法系统支持五种内部 handler，各自适用于不同的场景：
@@ -78,9 +84,24 @@ echo $big->mul(2)->toString();  // → "24691357802469135780"
 | `php_fn_ref` | 调用 PHP 函数并通过引用修改原值（仅 Array） | `$arr->push(1)` → `array_push($arr, 1)` |
 | `direct_method_mutate` | 调用 Variant 的变异成员方法 | `$arr->set(0, 1)` → `arr.set(0, 1)` |
 
+### 2.3 参数形式
+
+内置通用方法只接受位置参数，唯一例外是 handler 为 `php_fn` / `php_fn_ref` 的方法：
+它们对应真实的 PHP 函数，支持使用该函数形参名的**命名参数**，例如
+`$s->replace(replace: '+', search: '-')`、`$s->pad(8, pad_type: STR_PAD_LEFT)`。
+
+- 接收者占用底层函数自己的一个形参，不能被命名。
+- 被跳过的可选参数使用函数的默认值补齐。
+- 各操作数仍按源码书写顺序求值，与 PHP 一致。
+- 参数展开（`...$args`）以及其他 handler 上的命名参数会导致编译错误。
+
+### 2.4 扩展方法按静态类型绑定
+
+`MethodsFor` 扩展方法根据接收者声明的类选择。若已编译的子类声明了同名真实方法，仍会调用扩展方法，编译器会给出警告，因为它绕过了该子类方法。运行时才加载的子类不会被检测。
+
 ---
 
-## 3. 支持的类型一览
+# 3. 支持的类型一览
 
 | 类型 | 方法数量 | 主要分类 |
 |------|---------|---------|
@@ -119,6 +140,8 @@ $a->dec();          // a--  → 100
 $a = 100;
 $b = $a->add(50);  // $a 变为 150，$b 也是 150（返回新值）
 ```
+
+> **原生语义**：native `int`/`float` 的算术直接编译为 C++ 运算符，**不遵循 PHP 规则**。例如 `int` 的 `div(0)`/`mod(0)` 会触发 SIGFPE，`int` 溢出按 C++ 处理（有符号溢出为未定义行为），不会提升为 float；`float` 除零得到 `inf`/`nan`，不会抛出 `DivisionByZeroError`。`INT_MIN` 的 `div(-1)`/`mod(-1)` 同样会触发 SIGFPE。这些方法有意不检查除数，以保证热点循环零开销；除数可能为 0 时，请在调用 `div()`/`mod()` 之前自行判断（`if ($divisor == 0) { ... }`）。需要 PHP 语义（抛异常、溢出提升）时，请使用 `var int`（或 `var float`）。
 
 ### 4.2 数学函数
 
@@ -651,7 +674,7 @@ $client->recvFrom(1024);                 // stream_socket_recvfrom(...)
 $client->recvFrom(1024, 0, $addr);       // 带地址
 
 // 控制
-$client->enableCrypto(true);             // stream_socket_enable_crypto → 启用 TLS
+$client->enableCrypto(true);             // stream_socket_enable_crypto → 启用 TLS；返回 var（true、false 或 0）
 $client->shutdown(STREAM_SHUT_RDWR);     // stream_socket_shutdown(...)
 
 // 过滤器

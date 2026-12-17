@@ -60,7 +60,7 @@
   "minimum-stability": "dev",
   "prefer-stable": true,
   "require-dev": {
-    "swoole/typephp": "^0.9.4"
+    "swoole/typephp": "^0.10.1"
   },
   "repositories": [{
     "name": "packagist",

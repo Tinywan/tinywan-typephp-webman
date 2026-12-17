@@ -16,11 +16,23 @@
 
 #pragma once
 
+#if defined(__APPLE__) && defined(__clang__)
+// libc++abi matches pointer exceptions by RTTI identity across dylibs. Hidden
+// extension symbols must not give Zend's exception carrier a private typeinfo.
+struct __attribute__((type_visibility("default"))) _zend_object;
+#endif
+
 /**
  * Do not trust any header files of PHP, its internal implementation is very chaotic,
  * which must be wrapped in extern "C" {}
  */
 extern "C" {
+#if defined(PHP_WIN32) && defined(__clang__) && !defined(PHP_NANO)
+// MSVC-built PHP does not export Clang's constant-size allocator functions.
+// Disable them before php.h includes zend_alloc.h. Nano builds its own allocator.
+#include "Zend/zend_portability.h"
+#undef HAVE_BUILTIN_CONSTANT_P
+#endif
 #include "php.h"
 #include "zend_ini.h"
 #include "zend_enum.h"
@@ -361,12 +373,30 @@ PHPX_API uint32_t getPropertyOffset(zend_class_entry *ce, const String &prop);
 
 PHPX_API Int toSize(const String &str);
 PHPX_API Array toArray(const Variant &v);
+/**
+ * Calls the class-declared keyword method named by `lower` on an object after
+ * verifying the keyword contract (public, non-static, no parameters, exact
+ * return type mask). Returns false when the class does not declare it.
+ */
+PHPX_API bool callKeywordMethod(const Variant &object,
+                                const String &lower,
+                                uint32_t expected_mask,
+                                const char *expected,
+                                Variant &result);
 enum class TypedArrayValueType : uint8_t { Int, Float, Bool, String, Array, Object, Any };
 PHPX_API Array toTypedArray(const Array &values,
                             bool string_keys,
                             TypedArrayValueType value_type,
                             zend_class_entry *value_class = nullptr);
 PHPX_API Object toObject(const Variant &v);
+// Unlike toObject(), a non-object value is a TypeError instead of being wrapped.
+PHPX_API Object toExactObject(const Variant &v);
+// Strict result checks for PHP functions that return false on failure: any
+// value of another type (notably false) throws a TypeError.
+PHPX_API String toExactString(const Variant &v);
+PHPX_API Int toExactInt(const Variant &v);
+PHPX_API Float toExactFloat(const Variant &v);
+PHPX_API Array toExactArray(const Variant &v);
 PHPX_API Object toObject(const Variant &v, const String &class_name);
 
 Resource *getResource(const std::string &name);
@@ -1118,26 +1148,17 @@ class Variant {
     Variant(const char *str, size_t len) {
         setStr(zend_string_init_fast(str, len));
     }
-    /**
-     * !!! [UNSAFE] `persistent` argument
-     * When `persistent` is `true`, it will never be released until the process exits.
-     * Please note that this approach is intended solely for global constant objects.
-     */
+    // Persistent literals have process lifetime, including construction before
+    // Zend startup. They are immutable and do not participate in refcounting.
     Variant(const char *str, size_t len, bool persistent) {
         if (persistent) {
-            ZVAL_NEW_STR(&val, zend_string_init(str, len, persistent));
-            /**
-             * There is a flaw in PHP's design: persistent strings cause assertion failures upon destruction.
-             * By incrementing the reference count once, these strings are never released,
-             * and are instead reclaimed automatically by the operating system when the process terminates.
-             */
-            addRef();
-            /**
-             * Persistent string must have its hash value precomputed. This string may be used for hash lookups in a
-             * multi-threaded environment. If the hash value is null and requires calculation, it may lead to
-             * multi-thread contention.
-             */
-            zend_string_hash_val(Z_STR(val));
+            auto *literal = zend_string_init(str, len, true);
+            zend_string_hash_val(literal);
+            // Do not use Zend's intern pool: static C++ constructors precede
+            // its initialization. These private immortal strings deliberately
+            // live until process exit, as the persistent constructor promises.
+            GC_ADD_FLAGS(literal, IS_STR_INTERNED | IS_STR_PERMANENT);
+            ZVAL_INTERNED_STR(&val, literal);
         } else {
             setStr(zend_string_init_fast(str, len));
         }
@@ -2994,6 +3015,8 @@ static inline Object toObject(const Variant &v, zend_class_entry *ce) {
 
 extern PHPX_API Variant null;
 extern PHPX_API Object null_object;
+// Read-only shared wrapper for Zend's interned empty string, bound by request_init().
+extern PHPX_API const String &empty_string;
 extern PHPX_API Int zero;
 extern PHPX_API Variant true_;
 extern PHPX_API Variant false_;
@@ -3066,10 +3089,39 @@ static inline Object newObject(const Variant &name, FixedArgs args, zend_array *
 }
 
 static inline Object getEnumCase(zend_class_entry *ce, const String &name) {
-    return {zend_enum_get_case(ce, name.str())};
+    if (UNEXPECTED(ce == nullptr)) {
+        throwError("Cannot fetch enum case from null class entry");
+        return {};
+    }
+    if (UNEXPECTED(!(ce->ce_flags & ZEND_ACC_ENUM))) {
+        throwError("Class %s is not an enum", ZSTR_VAL(ce->name));
+        return {};
+    }
+    auto *constant = static_cast<zend_class_constant *>(zend_hash_find_ptr(CE_CONSTANTS_TABLE(ce), name.str()));
+    if (UNEXPECTED(constant == nullptr)) {
+        throwError("Undefined constant %s::%s", ZSTR_VAL(ce->name), name.data());
+        return {};
+    }
+    if (UNEXPECTED(!(ZEND_CLASS_CONST_FLAGS(constant) & ZEND_CLASS_CONST_IS_CASE))) {
+        throwError("Constant %s::%s is not an enum case", ZSTR_VAL(ce->name), name.data());
+        return {};
+    }
+    // Unlike zend_enum_get_case(), this path propagates lazy evaluation
+    // failures rather than asserting that case initialization cannot fail.
+    auto *value = zend_get_class_constant_ex(ce->name, name.str(), ce, ZEND_FETCH_CLASS_EXCEPTION);
+    throwErrorIfOccurred();
+    if (UNEXPECTED(value == nullptr || Z_TYPE_P(value) != IS_OBJECT || Z_OBJCE_P(value) != ce)) {
+        throwError("Invalid enum case %s::%s", ZSTR_VAL(ce->name), name.data());
+        return {};
+    }
+    return {Z_OBJ_P(value)};
 }
 
 static inline String getEnumCaseName(Object &obj) {
+    if (UNEXPECTED(!obj.isObject() || !(obj.ce()->ce_flags & ZEND_ACC_ENUM))) {
+        throwError("Expected an enum case object");
+        return {};
+    }
     return {zend_enum_fetch_case_name(obj.object()), Ctor::Indirect};
 }
 }  // namespace php

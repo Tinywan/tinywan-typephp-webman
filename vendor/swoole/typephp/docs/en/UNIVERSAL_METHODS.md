@@ -2,6 +2,10 @@
 
 This tutorial comprehensively introduces the AOT compiler's **Universal Methods** system—a mechanism for zero-overhead method calls on native types using the `$value->method()` syntax.
 
+> ⚠️ **Compiler hard dependency**: the TypePHP compiler depends strongly on the keyword methods such as `toArray`, `toInt` and `toFloat`. The type system can only be established through these methods, so they are built into the compiler and **their type contract cannot be changed at the PHP code level**. For example, when the compiler sees `toArray()` it knows the expression is always `php::Array`.
+>
+> A TypePHP-compiled class may still provide the implementation of `toInt`, `toFloat`, `toString`, `toBool` and `toArray`, provided the declaration is `public`, non-static, takes no parameters and returns exactly the keyword's type (not nullable, not by reference); anything else is a compile error, also for interfaces and traits. When the receiver's static class (or a parent/interface) declares such a method, the call is an ordinary method call and takes precedence over the built-in conversion; for `toString()` the order is `toString()`, then `__toString()`, then the default conversion. For `mixed`/`any`/`object` receivers an object is checked at runtime and dispatched to its same-named method (signature verified; a mismatch throws an Error); every other value, including `null`, uses the direct default conversion. The other keyword methods (`toAny`, `toRef`, `toObject`, `instanceOf`, `toStdList`, `toStdDict`, `toStream`, `toBigInt`, `toBigFloat`, `toDecimal`) remain reserved: ordinary classes cannot declare them (Native classes keep their explicit conversion methods).
+
 ## Table of Contents
 
 1. [What Are Universal Methods](#1-what-are-universal-methods)
@@ -64,6 +68,8 @@ Each universal method call goes through the following steps at compile time:
 3. **Argument validation**: Check that the number of arguments is within the `min_args` ~ `max_args` range
 4. **Code generation**: Generate the corresponding C/C++ call code based on the handler type
 
+As in PHP, method names are case-insensitive: `$x->TOARRAY()` is the keyword method `toArray()`, `$s->STARTSWITH('a')` is `startsWith()`, and `MethodsFor` extension methods (including `*` keyword extensions) are matched the same way. A `MethodsFor('*')` provider cannot declare a public method whose name matches a builtin keyword method (`toInt`, `toArray`, `instanceOf`, …); this is a compile error. A statically written name is canonicalized before lookup; a dynamic name (`$x->$name()`) is a runtime call and never resolves to a keyword method.
+
 ### 2.2 Handler Types
 
 The universal methods system supports five internal handlers, each suited to different scenarios:
@@ -78,9 +84,25 @@ The universal methods system supports five internal handlers, each suited to dif
 | `php_fn_ref` | Calls a PHP function and modifies the original value by reference (Array only) | `$arr->push(1)` → `array_push($arr, 1)` |
 | `direct_method_mutate` | Calls a mutating Variant member method | `$arr->set(0, 1)` → `arr.set(0, 1)` |
 
+### 2.3 Argument Forms
+
+Builtin universal methods accept positional arguments only, with one exception:
+methods whose handler is `php_fn` or `php_fn_ref` map onto a real PHP function
+and accept **named arguments** using that function's parameter names, for
+example `$s->replace(replace: '+', search: '-')` or `$s->pad(8, pad_type: STR_PAD_LEFT)`.
+
+- The receiver occupies its own parameter of the underlying function and cannot be named.
+- Skipped optional parameters are filled with the function's default values.
+- Operands are still evaluated in source order, as in PHP.
+- Argument unpacking (`...$args`) and named arguments on other handlers are compile errors.
+
+### 2.4 Extension methods are bound to the static type
+
+A `MethodsFor` extension is chosen from the receiver's declared class. If a compiled subclass declares a real method with the same name, the extension is still called, and the compiler emits a warning because it bypasses that subclass method. Subclasses loaded at runtime are not detected.
+
 ---
 
-## 3. Supported Types Overview
+# 3. Supported Types Overview
 
 | Type | Method Count | Main Categories |
 |------|---------|---------|
@@ -119,6 +141,8 @@ $a->dec();          // a--  → 100
 $a = 100;
 $b = $a->add(50);  // $a becomes 150, $b is also 150 (returns the new value)
 ```
+
+> **Native semantics**: arithmetic on a native `int`/`float` compiles to plain C++ operators and does **not** follow PHP rules. For example `div(0)`/`mod(0)` raise SIGFPE for `int`, `int` overflow wraps (undefined behavior for signed types) instead of promoting to float, and `float` division by zero yields `inf`/`nan` instead of throwing `DivisionByZeroError`. `INT_MIN`'s `div(-1)`/`mod(-1)` also raises SIGFPE. These methods deliberately add no divisor check, so hot loops pay no cost; when the divisor may be zero, test it yourself (`if ($divisor == 0) { ... }`) before calling `div()`/`mod()`. Use `var int` (or `var float`) when PHP semantics such as exceptions or overflow promotion are required.
 
 ### 4.2 Math Functions
 
@@ -651,7 +675,7 @@ $client->recvFrom(1024);                 // stream_socket_recvfrom(...)
 $client->recvFrom(1024, 0, $addr);       // with address
 
 // Control
-$client->enableCrypto(true);             // stream_socket_enable_crypto → enables TLS
+$client->enableCrypto(true);             // stream_socket_enable_crypto → enables TLS; returns var (true, false or 0)
 $client->shutdown(STREAM_SHUT_RDWR);     // stream_socket_shutdown(...)
 
 // Filters

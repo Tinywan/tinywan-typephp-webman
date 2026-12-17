@@ -275,7 +275,9 @@ class ClassTest extends \BaseTest
         $this->assertNotFalse($arrayableStart);
         $printerCode = substr($code, $printerStart, $arrayableStart - $printerStart);
         $arrayableCode = substr($code, $arrayableStart);
-        $this->assertSame(4, substr_count($printerCode, 'php::toString('));
+        $this->assertSame(3, substr_count($printerCode, 'php::toString('));
+        // The mixed field dispatches to a user-declared toString() at runtime.
+        $this->assertSame(1, substr_count($printerCode, 'typephp_keyword_to_string('));
         $this->assertStringNotContainsString('php::toString(', $arrayableCode);
     }
 
@@ -458,11 +460,11 @@ class ClassTest extends \BaseTest
         );
         $this->assertStringContainsString('php_hierarchybasemethods__inheritedextension(', $cpp);
         $this->assertMatchesRegularExpression(
-            '/php_hierarchychildmethods__nearestextension\([^,\n]+, child\)/',
+            '/php_hierarchychildmethods__nearestextension\([^,\n]+, typephp_object_receiver\(child, "[^"]+"\)\)/',
             $cpp,
         );
         $this->assertMatchesRegularExpression(
-            '/php_hierarchybasemethods__nearestextension\([^,\n]+, base\)/',
+            '/php_hierarchybasemethods__nearestextension\([^,\n]+, typephp_object_receiver\(base, "[^"]+"\)\)/',
             $cpp,
         );
         $this->assertSame(

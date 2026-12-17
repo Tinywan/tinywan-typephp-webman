@@ -13,15 +13,14 @@ class FunctionContextTest extends TestCase
         $ctx = new FunctionContext();
 
         $this->assertEmpty($ctx->objects);
-        $this->assertEmpty($ctx->stdArrays);
-        $this->assertEmpty($ctx->stdContainers);
+        $this->assertNull($ctx->getStdStorageInfo('missing'));
+        $this->assertFalse($ctx->isStdContainerIterating('missing'));
         $this->assertEmpty($ctx->localVars);
         $this->assertEmpty($ctx->staticVars);
         $this->assertEmpty($ctx->globalVars);
-        $this->assertEmpty($ctx->ceWrappers);
+        $this->assertEmpty($ctx->getClassWrappers());
         $this->assertEmpty($ctx->arguments);
-        $this->assertEmpty($ctx->beforeStmtLines);
-        $this->assertEmpty($ctx->afterStmtLines);
+        $this->assertFalse($ctx->statements->hasPending());
         $this->assertEmpty($ctx->objectProps);
         $this->assertEmpty($ctx->scopeLayouts);
 
@@ -29,7 +28,7 @@ class FunctionContextTest extends TestCase
         $this->assertSame(0, $ctx->scopeLevel);
         $this->assertFalse($ctx->inLoop);
         $this->assertFalse($ctx->inClosure);
-        $this->assertFalse($ctx->needsUserCodeCallableScope);
+        $this->assertFalse($ctx->needsUserCodeCallableScope());
     }
 
     public function testEnterScopeIncrementsLevel(): void
@@ -75,15 +74,15 @@ class FunctionContextTest extends TestCase
         $ctx->tmpVarIndex = 5;
         $this->assertSame(5, $ctx->tmpVarIndex);
 
-        $ctx->needsUserCodeCallableScope = true;
-        $this->assertTrue($ctx->needsUserCodeCallableScope);
+        $ctx->requireUserCodeCallableScope(static fn() => 'callable_scope');
+        $this->assertTrue($ctx->needsUserCodeCallableScope());
     }
 
     public function testLocalVarsManipulation(): void
     {
         $ctx = new FunctionContext();
-        $ctx->localVars['x'] = 'php::Int';
-        $ctx->localVars['name'] = 'php::Str';
+        $ctx->addLocalVar('x', 'php::Int');
+        $ctx->addLocalVar('name', 'php::Str');
 
         $this->assertArrayHasKey('x', $ctx->localVars);
         $this->assertArrayHasKey('name', $ctx->localVars);
@@ -94,8 +93,8 @@ class FunctionContextTest extends TestCase
     public function testObjectsMap(): void
     {
         $ctx = new FunctionContext();
-        $ctx->objects['obj1'] = 'stdClass';
-        $ctx->objects['obj2'] = 'DateTime';
+        $ctx->bindObjectDispatchClass('obj1', 'stdClass');
+        $ctx->bindObjectDispatchClass('obj2', 'DateTime');
 
         $this->assertCount(2, $ctx->objects);
         $this->assertEquals('stdClass', $ctx->objects['obj1']);
@@ -104,10 +103,10 @@ class FunctionContextTest extends TestCase
     public function testBeforeAfterStmtLines(): void
     {
         $ctx = new FunctionContext();
-        $ctx->beforeStmtLines[] = 'int x = 1;';
-        $ctx->afterStmtLines[] = 'x = 0;';
+        $ctx->statements->addBefore('int x = 1;');
+        $ctx->statements->addAfter('x = 0;');
 
-        $this->assertCount(1, $ctx->beforeStmtLines);
-        $this->assertCount(1, $ctx->afterStmtLines);
+        $this->assertSame(['int x = 1;'], $ctx->statements->takeBefore());
+        $this->assertSame(['x = 0;'], $ctx->statements->takeAfter());
     }
 }

@@ -125,8 +125,13 @@ trait CallArgumentGenerator
         bool $materializeTrailingDefaults = false,
     ): string {
         $this->assertCallArgumentLimit($callArgs);
-        $this->context->typedRefBridgeScopes[] = [];
-        try {
+        // Pending after-lines that predate this call (short-circuit captures,
+        // assignment heads) mark the boundary of the region this call's
+        // cleanup must stay inside: capture keeps cleanup suffixes by count,
+        // so a line before this baseline can be flushed in another scope
+        // than the guard declaration queued below.
+        return $this->context->withTypedRefBridgeScope(function () use ($callArgs, $nativeFunc, $parameterOffset, $deferTrailingDefaults, $materializeTrailingDefaults): string {
+            $afterStmtStart = $this->context->statements->afterCount();
             $functionDef = $this->getFunction($nativeFunc);
             $providedArgs = [];
             $defaultArgs = [];
@@ -305,20 +310,51 @@ trait CallArgumentGenerator
                     }
                 }
 
-                $variadicVar ??= $this->addTmpVar(Type::ARRAY);
+                if ($variadicVar === null) {
+                    // Keep the aggregation array in the function preamble
+                    // (addTmpVar) so a forward goto can never jump across a
+                    // call-site C++ local declaration, and reset it instead.
+                    // The reset runs on every evaluation of the call site, so a
+                    // call inside a loop aggregates into an empty array every
+                    // iteration instead of accumulating arguments.
+                    $variadicVar = $this->addTmpVar(Type::ARRAY);
+                    $this->addBeforeStmtLine($variadicVar . '.unset();');
+                    if ($argInfo->byRef) {
+                        // The aggregation array owns the second reference to
+                        // every caller slot. Release it before every
+                        // RefWrap::commit() of this call — including bridges
+                        // already queued for fixed by-ref parameters lowered
+                        // before the variadic. Committing while the second
+                        // reference is alive trips the typed-reference escape
+                        // check. Splice at this call's entry baseline, not at
+                        // index 0: capture helpers split cleanup statements by
+                        // count, and the cleanup must stay in the same region
+                        // as the guard declaration. Everything there still
+                        // runs after the call, and the guard destructor still
+                        // releases during C++ exception unwinding into a PHP
+                        // catch block.
+                        $cleanupGuard = $this->genTmpVarName();
+                        $this->addBeforeStmtLine('php::ArrayCleanupGuard ' . $cleanupGuard
+                            . '{' . $variadicVar . '};');
+                        $this->context->statements->insertAfter(
+                            $afterStmtStart,
+                            [$cleanupGuard . '.cleanup();'],
+                        );
+                    }
+                }
                 if ($arg->unpack) {
                     $method = $argInfo->byRef ? 'mergeReferences' : 'merge';
-                    $this->context->beforeStmtLines[] = $variadicVar . '.' . $method
-                        . '(' . $this->parseArrayArg($arg) . ');';
+                    $this->addBeforeStmtLine($variadicVar . '.' . $method
+                        . '(' . $this->parseArrayArg($arg) . ');');
                 } elseif ($variadicName !== null) {
                     $value = $this->getTypeConvertedArg($arg, $argInfo, $callableName, $variadicArgIndex);
                     $method = $argInfo->byRef ? 'set' : 'setValue';
-                    $this->context->beforeStmtLines[] = $variadicVar . '.' . $method . '('
-                        . $this->getLiteralString($variadicName) . ', ' . $value . ');';
+                    $this->addBeforeStmtLine($variadicVar . '.' . $method . '('
+                        . $this->getLiteralString($variadicName) . ', ' . $value . ');');
                 } else {
                     $value = $this->getTypeConvertedArg($arg, $argInfo, $callableName, $variadicArgIndex);
                     $method = $argInfo->byRef ? 'append' : 'appendValue';
-                    $this->context->beforeStmtLines[] = $variadicVar . '.' . $method . '(' . $value . ');';
+                    $this->addBeforeStmtLine($variadicVar . '.' . $method . '(' . $value . ');');
                 }
             }
 
@@ -329,21 +365,10 @@ trait CallArgumentGenerator
             }
             if ($variadicVar !== null) {
                 $resolvedArgs[$variadicArgIndex] = $variadicVar;
-                if ($functionDef->argInfoList[$variadicArgIndex]->byRef) {
-                    // The aggregation array owns the second reference to every
-                    // caller slot. Release it after the full PHP statement and
-                    // also during C++ exception unwinding into a PHP catch block.
-                    $cleanupGuard = $this->genTmpVarName();
-                    $this->context->beforeStmtLines[] = 'php::ArrayCleanupGuard ' . $cleanupGuard
-                        . '{' . $variadicVar . '};';
-                    $this->context->afterStmtLines[] = $cleanupGuard . '.cleanup();';
-                }
             }
             ksort($resolvedArgs);
             return implode(', ', $resolvedArgs);
-        } finally {
-            array_pop($this->context->typedRefBridgeScopes);
-        }
+        });
     }
 
     protected function isReferenceArgument($funcName, $className, $argIndex): bool
@@ -499,21 +524,21 @@ trait CallArgumentGenerator
             if ($className === self::DYNAMIC_CALLED_CLASS) {
                 return false;
             }
-            $ref = Reflection::getClass($className);
-            if (!$ref) {
+            $classRef = Reflection::getClass($className);
+            if (!$classRef) {
                 return false;
             }
             try {
-                $params = $ref->getMethod($funcName)->getParameters();
+                $params = $classRef->getMethod($funcName)->getParameters();
             } catch (\ReflectionException) {
                 return false;
             }
         } else {
-            $ref = Reflection::getFunction($funcName);
-            if (!$ref) {
+            $functionRef = Reflection::getFunction($funcName);
+            if (!$functionRef) {
                 return false;
             }
-            $params = $ref->getParameters();
+            $params = $functionRef->getParameters();
         }
 
         $variadicParam = null;
@@ -540,9 +565,8 @@ trait CallArgumentGenerator
         // Nested calls need independent bridge identities and commit points.
         // Within one call, typed aliases that share a canonical native root
         // must reuse one RefWrap so Zend observes one reference identity.
-        $this->context->typedRefBridgeScopes[] = [];
-        $afterStmtStart = count($this->context->afterStmtLines);
-        try {
+        return $this->context->withTypedRefBridgeScope(function () use ($args, $funcName, $className, $separateNamedArgs, $forceArrayArgs, $preserveExistingReferences): string {
+            $afterStmtStart = $this->context->statements->afterCount();
             $list_args = [];
             $arrayArgsVar = null;
             $argsVar = null;
@@ -588,14 +612,14 @@ trait CallArgumentGenerator
                     $hasUnpack = true;
                     if (!$forceArrayArgs && $separateNamedArgs) {
                         $callArgs = $this->ensureCallArgs($argsVar, $list_args);
-                        $this->context->beforeStmtLines[] = $callArgs . '.appendUnpacked(' . $this->parseArrayArg($arg) . ');';
+                        $this->addBeforeStmtLine($callArgs . '.appendUnpacked(' . $this->parseArrayArg($arg) . ');');
                         if ($arg->getAttribute(self::ATTR_SCOPED_CALLBACK) === 'normalize-unpacked') {
-                            $this->context->beforeStmtLines[] = 'php::normalizeCallableClass('
-                                . $callArgs . ', 0, ' . $this->getCallableScopeExpr() . ');';
+                            $this->addBeforeStmtLine('php::normalizeCallableClass('
+                                . $callArgs . ', 0, ' . $this->getCallableScopeExpr() . ');');
                         }
                     } else {
                         $arrayArgs = $this->ensureCallArrayArgs($arrayArgsVar, $list_args);
-                        $this->context->beforeStmtLines[] = $arrayArgs . '.merge(' . $this->parseArrayArg($arg) . ');';
+                        $this->addBeforeStmtLine($arrayArgs . '.merge(' . $this->parseArrayArg($arg) . ');');
                     }
                     continue;
                 }
@@ -619,12 +643,12 @@ trait CallArgumentGenerator
                     $value = $this->wrapScopedCallbackArg($arg, $value);
                     if ($separateNamedArgs) {
                         $namedArgsArray = $this->ensureCallNamedArgs($namedArgsVar);
-                        $this->context->beforeStmtLines[] = $namedArgsArray . '.set(' . $this->getLiteralString($arg->name->name) . ', ' . $value . ');';
+                        $this->addBeforeStmtLine($namedArgsArray . '.set(' . $this->getLiteralString($arg->name->name) . ', ' . $value . ');');
                     } else {
                         $arrayArgs = $this->ensureCallArrayArgs($arrayArgsVar, $list_args);
                         $method = $forceArrayArgs ? 'setValue' : 'set';
-                        $this->context->beforeStmtLines[] = $arrayArgs . '.' . $method . '('
-                            . $this->getLiteralString($arg->name->name) . ', ' . $value . ');';
+                        $this->addBeforeStmtLine($arrayArgs . '.' . $method . '('
+                            . $this->getLiteralString($arg->name->name) . ', ' . $value . ');');
                     }
                     continue;
                 }
@@ -681,7 +705,7 @@ trait CallArgumentGenerator
                         // Global variable passed as a by-reference argument
                         if ($byRef) {
                             $ref = $this->addTmpVar(Type::REF);
-                            $this->context->beforeStmtLines[] = $ref . ' = ' . $globalVar . '.toReference();';
+                            $this->addBeforeStmtLine($ref . ' = ' . $globalVar . '.toReference();');
                             $this->addPositionalCallArg('&' . $ref, $arrayArgsVar, $list_args, $forceArrayArgs);
                         } else {
                             $this->addPositionalCallArg(
@@ -724,7 +748,7 @@ trait CallArgumentGenerator
                         }
                         $tmpRef = $this->genTmpVarName();
                         $this->addLocalVar($tmpRef, Type::REF);
-                        $this->context->beforeStmtLines[] = $tmpRef . ' = ' . $this->parseChainedExpr($arg->value, self::OP_REFVAL) . ';';
+                        $this->addBeforeStmtLine($tmpRef . ' = ' . $this->parseChainedExpr($arg->value, self::OP_REFVAL) . ';');
                         $this->addPositionalCallArg('&' . $tmpRef, $arrayArgsVar, $list_args, $forceArrayArgs);
                         continue;
                     }
@@ -753,9 +777,7 @@ trait CallArgumentGenerator
                 $namedArgsVar,
             );
             return $result;
-        } finally {
-            array_pop($this->context->typedRefBridgeScopes);
-        }
+        });
     }
 
     private function isExistingReferenceCallArg(Node\Arg $arg): bool
@@ -785,7 +807,7 @@ trait CallArgumentGenerator
     {
         if ($argsVar === null) {
             $argsVar = $this->genTmpVarName();
-            $this->context->beforeStmtLines[] = Type::ARGS . ' ' . $argsVar . '{' . Symbol::argList() . '{' . implode(', ', $listArgs) . '}};';
+            $this->addBeforeStmtLine(Type::ARGS . ' ' . $argsVar . '{' . Symbol::argList() . '{' . implode(', ', $listArgs) . '}};');
             $listArgs = [];
         }
         return $argsVar;
@@ -795,7 +817,7 @@ trait CallArgumentGenerator
     {
         if ($arrayArgsVar === null) {
             $arrayArgsVar = $this->genTmpVarName();
-            $this->context->beforeStmtLines[] = Type::ARRAY . ' ' . $arrayArgsVar . '{' . implode(', ', $listArgs) . '};';
+            $this->addBeforeStmtLine(Type::ARRAY . ' ' . $arrayArgsVar . '{' . implode(', ', $listArgs) . '};');
             $listArgs = [];
         }
         return $arrayArgsVar;
@@ -805,7 +827,7 @@ trait CallArgumentGenerator
     {
         if ($namedArgsVar === null) {
             $namedArgsVar = $this->genTmpVarName();
-            $this->context->beforeStmtLines[] = Type::ARRAY . ' ' . $namedArgsVar . ';';
+            $this->addBeforeStmtLine(Type::ARRAY . ' ' . $namedArgsVar . ';');
         }
         return $namedArgsVar;
     }
@@ -828,7 +850,7 @@ trait CallArgumentGenerator
             $cleanup[] = $namedArgsVar . '.unset();';
         }
         if ($cleanup !== []) {
-            array_splice($this->context->afterStmtLines, $afterStmtStart, 0, $cleanup);
+            $this->context->statements->insertAfter($afterStmtStart, $cleanup);
         }
     }
 
@@ -840,7 +862,7 @@ trait CallArgumentGenerator
     ): void {
         if ($arrayArgsVar !== null) {
             $method = $appendByValue ? 'appendValue' : 'append';
-            $this->context->beforeStmtLines[] = $arrayArgsVar . '.' . $method . '(' . $value . ');';
+            $this->addBeforeStmtLine($arrayArgsVar . '.' . $method . '(' . $value . ');');
         } else {
             $listArgs[] = $value;
         }
@@ -863,7 +885,7 @@ trait CallArgumentGenerator
             );
         }
         // C++17 evaluates fixed argument array elements from left to right, but a
-        // later argument may emit captured beforeStmtLines while being lowered.
+        // later argument may emit captured prelude statements while being lowered.
         // Those statements are placed before the whole outer call and would
         // overtake an earlier Call left inside the initializer list. Complete
         // each direct Call in a temporary before lowering the next argument.
@@ -950,7 +972,7 @@ trait CallArgumentGenerator
             if ($array === 'GLOBALS') {
                 $globalVar = $this->parseGlobalsArrayDimFetch($arg->value);
                 $ref = $this->addTmpVar(Type::REF);
-                $this->context->beforeStmtLines[] = $ref . ' = ' . $globalVar . '.toReference();';
+                $this->addBeforeStmtLine($ref . ' = ' . $globalVar . '.toReference();');
                 return '&' . $ref;
             }
             if (!$this->hasVar($array)) {
@@ -968,7 +990,7 @@ trait CallArgumentGenerator
 
         $tmpRef = $this->genTmpVarName();
         $this->addLocalVar($tmpRef, Type::REF);
-        $this->context->beforeStmtLines[] = $tmpRef . ' = ' . $this->parseChainedExpr($arg->value, self::OP_REFVAL) . ';';
+        $this->addBeforeStmtLine($tmpRef . ' = ' . $this->parseChainedExpr($arg->value, self::OP_REFVAL) . ';');
         return '&' . $tmpRef;
     }
 
@@ -1021,7 +1043,7 @@ trait CallArgumentGenerator
             if ($array === 'GLOBALS') {
                 $globalVar = $this->parseGlobalsArrayDimFetch($inner);
                 $ref = $this->addTmpVar(Type::REF);
-                $this->context->beforeStmtLines[] = $ref . ' = ' . $globalVar . '.toReference();';
+                $this->addBeforeStmtLine($ref . ' = ' . $globalVar . '.toReference();');
                 return '&' . $ref;
             }
             if (!$this->hasVar($array)) {
@@ -1057,7 +1079,7 @@ trait CallArgumentGenerator
             // and replace the actual argument with it
             $tmpVar = $this->genTmpVarName();
             $this->addLocalVar($tmpVar, Type::REF);
-            $this->context->beforeStmtLines[] = $tmpVar . ' = ' . $this->parseExpr($arg->value) . '.toReference();';
+            $this->addBeforeStmtLine($tmpVar . ' = ' . $this->parseExpr($arg->value) . '.toReference();');
             $name = $tmpVar;
         }
         // For dynamic calls, the argument list is Variant rather than Reference,
@@ -1073,20 +1095,16 @@ trait CallArgumentGenerator
      */
     private function getDynamicTypedRefBridge(string $name, string $valueType): string
     {
-        $root = $this->context->typedRefRoots[$name] ?? $name;
-        $scopeIndex = array_key_last($this->context->typedRefBridgeScopes);
-        if ($scopeIndex === null) {
-            throw new \LogicException('Typed reference bridge requires an active call-argument scope');
-        }
-        if (isset($this->context->typedRefBridgeScopes[$scopeIndex][$root])) {
-            return $this->context->typedRefBridgeScopes[$scopeIndex][$root];
+        $existing = $this->context->findTypedRefBridge($name);
+        if ($existing !== null) {
+            return $existing;
         }
 
         $wrapper = $this->genTmpVarName();
-        $this->context->typedRefBridgeScopes[$scopeIndex][$root] = $wrapper;
-        $this->context->beforeStmtLines[] = 'php::RefWrap<' . $valueType . '> '
-            . $wrapper . '(' . $name . ');';
-        $this->context->afterStmtLines[] = $wrapper . '.commit();';
+        $this->context->registerTypedRefBridge($name, $wrapper);
+        $this->addBeforeStmtLine('php::RefWrap<' . $valueType . '> '
+            . $wrapper . '(' . $name . ');');
+        $this->addAfterStmtLine($wrapper . '.commit();');
         return $wrapper;
     }
 
@@ -1097,14 +1115,14 @@ trait CallArgumentGenerator
                 $valueExpr = $this->parseStdArrayDimFetch($arg->value);
                 $attr = $arg->value->getAttribute('stdArrayDimFetch');
                 if ($attr['accessLevel'] === $attr['totalLevel']) {
-                    return $this->convertExprFromType($this->context->stdArrays[$attr['var']]['type'], $valueExpr);
+                    return $this->convertExprFromType($this->getStdContainerVarInfo($attr['var'])['type'], $valueExpr);
                 } else {
                     return $this->convertArrayExpr($valueExpr);
                 }
             } else {
                 $valueExpr = $this->parseStdContainerDimFetch($arg->value);
                 $attr = $arg->value->getAttribute('stdContainerDimFetch');
-                return $this->convertExprFromType($this->context->stdContainers[$attr['var']]['type'], $valueExpr);
+                return $this->convertExprFromType($this->getStdContainerVarInfo($attr['var'])['type'], $valueExpr);
             }
         }
         $expr = $this->parseIdentifier($arg->value);

@@ -498,7 +498,7 @@ trait PropertyAccessTrait
                 $this->fatalError($expr, "The 'static' keyword can only be used as the class name in class methods");
             }
             $propertyName = $this->parseIdentifier($expr->name);
-            $slot = $this->registerStaticPropertySlot(
+            $slot = $this->context->registerStaticPropertySlot(
                 'static::$' . $propertyName,
                 'typephp_get_static_property_slot(' . $this->getCalledCeExpr() . ', '
                     . $this->getLiteralString($propertyName) . ')',
@@ -520,7 +520,7 @@ trait PropertyAccessTrait
             if ($resolution->nativeProperty && $class !== null) {
                 $classPtr = $this->getClassEntryPtr($class);
                 $property = $this->parseIdentifier($expr->name);
-                $slot = $this->registerStaticPropertySlot(
+                $slot = $this->context->registerStaticPropertySlot(
                     $class . '::$' . $property,
                     'typephp_get_static_property_slot(' . $classPtr . ', ' . $nativeProp . ')',
                 );
@@ -531,7 +531,7 @@ trait PropertyAccessTrait
                 // called CE is stable for this function invocation, just like
                 // static::$property, but not across separate invocations.
                 $propertyName = $this->parseIdentifier($expr->name);
-                $slot = $this->registerStaticPropertySlot(
+                $slot = $this->context->registerStaticPropertySlot(
                     'trait-self::$' . $propertyName,
                     'typephp_get_static_property_slot(' . $this->getCalledCeExpr() . ', '
                         . $this->getLiteralString($propertyName) . ')',
@@ -555,7 +555,7 @@ trait PropertyAccessTrait
         $info = $this->getHoistedObjectPropInfo($def->type);
         $propName = $this->parseIdentifier($expr->name);
         $classPtr = $this->getClassEntryPtr($class);
-        $slot = $this->registerStaticPropertySlot(
+        $slot = $this->context->registerStaticPropertySlot(
             $class . '::$' . $propName,
             'typephp_get_static_property_slot(' . $classPtr . ', ' . $nativeProp . ')',
         );
@@ -566,27 +566,6 @@ trait PropertyAccessTrait
         }
 
         return $slot;
-    }
-
-    /**
-     * Cache only the raw Zend static-property slot in the current C++ function
-     * invocation. Its value and reference/indirect state remain live and are
-     * deliberately re-read on every use.
-     */
-    private function registerStaticPropertySlot(string $key, string $resolver): string
-    {
-        if (isset($this->context->staticPropRefs[$key])) {
-            return $this->context->staticPropRefs[$key]['accessorName'] . '()';
-        }
-
-        $name = '_typephp_static_property_slot_' . count($this->context->staticPropRefs);
-        $accessorName = '_typephp_static_property_' . count($this->context->staticPropRefs);
-        $this->context->staticPropRefs[$key] = [
-            'name' => $name,
-            'accessorName' => $accessorName,
-            'resolver' => $resolver,
-        ];
-        return $accessorName . '()';
     }
 
     protected function parseStaticPropertyFetch(Expr\StaticPropertyFetch $expr): string
@@ -618,8 +597,8 @@ trait PropertyAccessTrait
 
         $classVar = $this->addTmpVar(Type::VAR);
         $propertyVar = $this->addTmpVar(Type::VAR);
-        $this->context->beforeStmtLines[] = $classVar . ' = ' . $classValue . ';';
-        $this->context->beforeStmtLines[] = $propertyVar . ' = ' . $propertyValue . ';';
+        $this->addBeforeStmtLine($classVar . ' = ' . $classValue . ';');
+        $this->addBeforeStmtLine($propertyVar . ' = ' . $propertyValue . ';');
 
         $className = '(' . $classVar . '.isObject() ? php::fn::get_class(' . $classVar . ') : php::toString(' . $classVar . '))';
         $helper = $reference ? Symbol::getStaticPropertyRef() : Symbol::getStaticProperty();
@@ -828,6 +807,11 @@ trait PropertyAccessTrait
             return;
         }
         if (!$this->isObjectClassStaticallyAssignableTo($rightClass, $def->class)) {
+            // `static` is late-bound and may yield a subclass satisfying the
+            // property type, so defer this to the runtime check.
+            if ($this->getCallReturnKeyword($right) === 'static') {
+                return;
+            }
             $this->fatalError(
                 $left,
                 "Cannot assign object of class `{$rightClass}` to {$label} `{$propName}` of class `{$def->class}`"
@@ -870,14 +854,16 @@ trait PropertyAccessTrait
             return $rightExpr;
         }
 
-        if ($rightType !== Type::VAR && $this->canAssignStaticTypeToObjectProperty($def, $rightType)) {
+        $rightClass = $this->detectClassOfExpr($right);
+        // "object" matches any class by storage type alone; keep the runtime is-a check.
+        $unknownObjectIntoTypedProperty = $rightType === Type::OBJECT && $def->class !== '' && $rightClass === '';
+        if ($rightType !== Type::VAR && $this->canAssignStaticTypeToObjectProperty($def, $rightType) && !$unknownObjectIntoTypedProperty) {
             return $rightExpr;
         }
         if ($rightType === Type::VAR && ($helper = $this->getFixedPropertyTypeCheckHelper($def)) !== null) {
             return $helper . '(' . $rightExpr . ', ' . $this->genCharPtr($this->getObjectPropertyTypeCheckDisplayName($left), true) . ')';
         }
 
-        $rightClass = $this->detectClassOfExpr($right);
         if ($rightClass !== '' && $compositeRelation === null) {
             return $rightExpr;
         }
@@ -1162,6 +1148,34 @@ trait PropertyAccessTrait
         return '[&]() {' . PHP_EOL . implode(PHP_EOL, $body) . PHP_EOL . '}()';
     }
 
+    /** Look up declaration metadata without lowering the receiver or emitting diagnostics. */
+    protected function findReadablePropertyDefinition(NodeAbstract $expr, bool $includeNative = false): ?PropertyDef
+    {
+        $static = $expr instanceof Expr\StaticPropertyFetch;
+        if (($expr instanceof Expr\PropertyFetch || $expr instanceof Expr\NullsafePropertyFetch)
+            && $expr->name instanceof Node\Identifier) {
+            $class = $this->detectDeclaredClassOfExpr($expr->var);
+        } elseif ($static && $expr->class instanceof Node\Name && $expr->name instanceof Node\VarLikeIdentifier) {
+            $class = $this->parseIdentifier($expr->class);
+            if ($class === 'static' || ($class === 'self' && $this->classDef?->trait)) {
+                return null;
+            }
+            $class = match ($class) {
+                'self' => $this->getFullClassName(),
+                'parent' => $this->classDef?->extends ?? '',
+                default => $this->getNamespacedClassName($class),
+            };
+        } else {
+            return null;
+        }
+        if ($class === '' || (!$includeNative && $this->isNativeObjectClass($class))) {
+            return null;
+        }
+        return $this->createPropertyAccessResolver()->findReadableProperty(
+            $class, $expr->name->toString(), $this->classDef ? $this->getFullClassName() : '', $static,
+        );
+    }
+
     protected function getPropertyIdentifier(Expr\PropertyFetch $expr, NodeAbstract $object, NodeAbstract $property): ?string
     {
         $target = $this->resolveInstancePropertyFetchTarget($object, $property);
@@ -1220,6 +1234,7 @@ trait PropertyAccessTrait
 
     protected function parsePropertyFetch(Expr\PropertyFetch $expr): string
     {
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, null);
         if ($this->containsNullsafeChain($expr->var)) {
             return $this->parseNullsafeExpr($expr);
         }
@@ -1305,6 +1320,15 @@ trait PropertyAccessTrait
             $getProperty = $objectVar . '.attr(' . $id . ', ' . $this->escapeAttrMode($update) . ')';
         }
         $def = $this->getNativePropertyDef($expr);
+        if ($def === null && $nativeExpressionClass !== '') {
+            // Expression receivers use dynamic lookup, but a readable readonly
+            // declaration still proves the scalar storage of a successful read.
+            $declared = $this->findReadablePropertyDefinition($expr);
+            if ($declared !== null && $declared->isReadonly()
+                && $this->usesNativeScalarStorage($declared->type)) {
+                $def = $declared;
+            }
+        }
         if ($def && $this->usesNativeScalarStorage($def->type)) {
             $propName = $this->parseIdentifier($property);
             $typedFetch = $this->emitNativeInstancePropertyTypedFetch(
@@ -1316,12 +1340,14 @@ trait PropertyAccessTrait
                 $getProperty,
             );
             if ($typedFetch !== null) {
+                $expr->setAttribute(self::ATTR_LOWERED_TYPE, $def->type);
                 return $typedFetch;
             }
         }
         if ($def) {
             $this->setNativePropertyValueSource($expr, self::NATIVE_PROPERTY_VALUE_DYNAMIC);
         }
+        $expr->setAttribute(self::ATTR_LOWERED_TYPE, Type::VAR);
         return $getProperty;
     }
 
@@ -1421,6 +1447,23 @@ trait PropertyAccessTrait
     ): ?string {
         if ($this->isPropertyFetchUpdate($expr) && !in_array($def->type, [Type::INT, Type::FLOAT], true)) {
             return null;
+        }
+
+        // Readonly properties cannot use hoisted references, regardless of
+        // the receiver. A checked read must report uninitialized properties
+        // before scalar conversion, rather than treating their slots as zero.
+        if ($def->isReadonly()) {
+            $scope = 'nullptr';
+            if ($this->usesTraitPropertyScope($objectVar)) {
+                $scope = 'php::FakeScopeGuard::current()';
+            } elseif ($this->classDef !== null) {
+                $scope = $this->getClassEntryPtr($this->getFullClassName());
+            }
+            $getter = 'typephp_read_property_scoped(' . $objectVar . ', '
+                . $this->getLiteralString($propName) . ', ' . $scope . ', '
+                . $this->escapeAttrMode($this->isPropertyFetchUpdate($expr)) . ')';
+            $this->setNativePropertyValueSource($expr, self::NATIVE_PROPERTY_VALUE_DYNAMIC);
+            return $this->convertExprFromType($def->type, $getter);
         }
 
         if ($def->type === Type::BOOL) {

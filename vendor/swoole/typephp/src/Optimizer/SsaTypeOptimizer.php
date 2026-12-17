@@ -99,7 +99,7 @@ trait SsaTypeOptimizer
         // pass has registered their inputs. This includes variables introduced
         // by destructuring foreach targets, which are deliberately not always
         // represented as standalone SSA definitions. Seed every statically
-        // named variable read as Var for analysis only; resetAnalysisTemporaries()
+        // named variable read as Var for analysis only; withAnalysisTemporaries()
         // restores the real symbol table before code generation, where genuine
         // undefined-variable diagnostics still run normally.
         $nodeFinder = new NodeFinder();
@@ -109,7 +109,7 @@ trait SsaTypeOptimizer
             }
             $varName = $this->escapeVarName($variable->name);
             if (!isset($this->context->arguments[$varName]) && !$this->hasVar($varName)) {
-                $this->context->localVars[$varName] = Type::VAR;
+                $this->context->setInferredLocalType($varName, Type::VAR);
             }
         }
 
@@ -137,7 +137,7 @@ trait SsaTypeOptimizer
         foreach (array_keys($groups) as $name) {
             $varName = $this->escapeVarName($name);
             if (!isset($this->context->arguments[$varName]) && !$this->hasVar($varName)) {
-                $this->context->localVars[$varName] = Type::VAR;
+                $this->context->setInferredLocalType($varName, Type::VAR);
             }
         }
 
@@ -208,7 +208,7 @@ trait SsaTypeOptimizer
                     $nonNarrowableType !== null
                     && in_array($nonNarrowableType, [Type::BIGINT, Type::DECIMAL, Type::BIGFLOAT, Type::STREAM], true)
                 ) {
-                    $this->context->localVars[$varName] = $nonNarrowableType;
+                    $this->context->setInferredLocalType($varName, $nonNarrowableType);
                 }
                 continue;
             }
@@ -230,7 +230,7 @@ trait SsaTypeOptimizer
             }
 
             // Apply narrowing — bypass getNativeType(): SSA has PROVEN the type.
-            $this->context->localVars[$varName] = $narrowedType;
+            $this->context->setInferredLocalType($varName, $narrowedType);
         }
     }
 
@@ -384,6 +384,25 @@ trait SsaTypeOptimizer
         if ($expr instanceof Node\Expr\BinaryOp) {
             return $this->exprCanOverflowInt($expr->left)
                 || $this->exprCanOverflowInt($expr->right);
+        }
+
+        // Follow expressions that forward a value. A wrapper must not hide
+        // overflow from a match arm or a declared int return boundary.
+        if ($expr instanceof Node\Expr\Ternary) {
+            return $this->exprCanOverflowInt($expr->if ?? $expr->cond)
+                || $this->exprCanOverflowInt($expr->else);
+        }
+        if ($expr instanceof Node\Expr\Match_) {
+            foreach ($expr->arms as $arm) {
+                if ($this->exprCanOverflowInt($arm->body)) {
+                    return true;
+                }
+            }
+        }
+        if ($expr instanceof Node\Expr\ErrorSuppress
+            || $expr instanceof Node\Expr\UnaryPlus
+            || $expr instanceof Node\Expr\UnaryMinus) {
+            return $this->exprCanOverflowInt($expr->expr);
         }
 
         return false;

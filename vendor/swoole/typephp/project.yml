@@ -1,9 +1,26 @@
 name: tpc
 build-mode: bin
-version: 0.9.4
+version: 0.10.0
 cxx-std: c++17
 cxx-flags:
   - -Wall
+
+# Required PHP modules for tpc and its production Composer runtime.
+# phpy remains optional and is checked only when Python features are used.
+ext-deps:
+  - Core
+  - Reflection
+  - SPL
+  - ctype
+  - date
+  - filter
+  - hash
+  - json
+  - mbstring
+  - pcre
+  - random
+  - standard
+  - tokenizer
 
 # Windows 资源文件配置（图标、版本信息等）
 # 仅在 Windows 平台编译 bin 模式时生效
@@ -12,8 +29,8 @@ resource:
   icon: swoole-logo.ico
   # 版本信息
   version-info:
-    file-version: 0.9.4.1112
-    product-version: 0.9.4
+    file-version: 0.10.0.1112
+    product-version: 0.10.0
     company-name: "上海识沃网络科技有限公司"
     file-description: "TypePHP Compiler"
     internal-name: "typephp"

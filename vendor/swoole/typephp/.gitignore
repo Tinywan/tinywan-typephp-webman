@@ -7,6 +7,7 @@
 /vendor
 /node_modules
 /tmp
+/var
 /projects
 /.php-cs-fixer.cache
 /.phpunit.cache
@@ -28,9 +29,12 @@ tests/**/*.diff
 tests/**/*.exp
 tests/**/*.log
 tests/**/*.out
+tests/**/*.sanitizer-*
 tests/**/*.php
+!tests/windows/clang/*.php
 tests/**/*.sh
 /*.browser/
 /tests/wasm/harness/node_modules/
 /ide-helper/
 /debug/
+/tools/typephp-mcp/build/

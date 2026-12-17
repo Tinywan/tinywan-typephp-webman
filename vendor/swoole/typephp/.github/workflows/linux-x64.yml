@@ -17,6 +17,26 @@ env:
   COMPOSER_PROCESS_TIMEOUT: 0
 
 jobs:
+  test_options:
+    name: Read test options from commit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      run_tests: ${{ steps.options.outputs.run_tests }}
+      phpt_matrix: ${{ steps.options.outputs.phpt_matrix }}
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+        with:
+          # pull_request normally checks out a synthetic merge commit. Read
+          # the source branch's message rather than that generated message.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Select test jobs
+        id: options
+        run: python3 .github/scripts/configure-test-options.py
+      - name: Test commit option selection
+        run: python3 -m unittest discover -s .github/scripts/tests
+
   build:
     # Compilation is always required; `--skip-tests` only suppresses downstream test jobs.
     name: Build - PHP ${{ matrix.php }} ZTS
@@ -32,6 +52,9 @@ jobs:
     steps:
       - name: Checkout TypePHP
         uses: actions/checkout@v4
+
+      - name: Configure CI build jobs
+        uses: ./.github/actions/configure-build-jobs
 
       - name: Checkout PHPX master
         uses: actions/checkout@v4
@@ -105,7 +128,7 @@ jobs:
             -D BUILD_EXT=OFF \
             -D GITHUB_ACTION=ON \
             -D php_dir="${PHP_HOME}"
-          cmake --build "${PHPX_HOME}/build" --target phpx --parallel 2
+          cmake --build "${PHPX_HOME}/build" --target phpx --parallel "${BUILD_JOBS}"
           test -f "${PHPX_HOME}/lib/libphpx.so"
 
       - name: Build phpy
@@ -113,7 +136,7 @@ jobs:
         run: |
           phpize
           ./configure
-          make -j2
+          make -j"${BUILD_JOBS}"
           test -f modules/phpy.so
 
       - name: Enable phpy extension
@@ -134,11 +157,15 @@ jobs:
       - name: Build tpc
         shell: bash
         run: |
-          php bin/tpc.php project.yml --job 2 --no-progress
+          php bin/tpc.php project.yml --job "${BUILD_JOBS}" --no-progress
           test -x ./tpc
           file ./tpc
           file ./tpc | grep -Eiq 'x86-64|x86_64|amd64'
           ./tpc --version
+
+      - name: Test bootstrap signatures
+        shell: bash
+        run: php bin/test-bootstrap-signatures.php --compiler=./tpc
 
       - name: Upload Linux x64 build outputs
         uses: actions/upload-artifact@v4
@@ -158,20 +185,24 @@ jobs:
 
   phpunit:
     name: PHPUnit - PHP ${{ matrix.php }} ZTS
-    if: ${{ startsWith(github.ref, 'refs/tags/') || !contains(github.event.head_commit.message || '', '--skip-tests') }}
+    if: needs.test_options.outputs.run_tests == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
-    needs: build
+    needs: [build, test_options]
     strategy:
       fail-fast: false
       matrix:
         php: ["8.4", "8.5"]
     env:
       PHPX_HOME: ${{ github.workspace }}/third_party/phpx
+      TYPEPHP_MCP_REQUIRE_BINARY: '1'
 
     steps:
       - name: Checkout TypePHP
         uses: actions/checkout@v4
+
+      - name: Configure CI build jobs
+        uses: ./.github/actions/configure-build-jobs
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -244,15 +275,28 @@ jobs:
         shell: bash
         run: echo "LD_LIBRARY_PATH=${PHPX_HOME}/lib:$(php-config --prefix)/lib" >> "${GITHUB_ENV}"
 
+      - name: Build typephp-mcp
+        shell: bash
+        run: |
+          php_home="$(php-config --prefix)"
+          export PHP_HOME="${php_home}"
+          # Lock critical section first: fails fast and needs no toolchain.
+          bash tools/typephp-mcp/tests/build-lock-test.sh
+          bash tools/typephp-mcp/build.sh
+          test -x tools/typephp-mcp/typephp_mcp
+          # Pin check_code to the compiler built above rather than relying on
+          # the auto-detection order (the repository also ships bin/tpc.php).
+          echo "TYPEPHP_MCP_TPC=${PWD}/tpc" >> "${GITHUB_ENV}"
+
       - name: Run PHPUnit
         run: vendor/bin/phpunit
 
   integration:
     name: EXT/LIB - PHP ${{ matrix.php }} ZTS
-    if: ${{ startsWith(github.ref, 'refs/tags/') || !contains(github.event.head_commit.message || '', '--skip-tests') }}
+    if: needs.test_options.outputs.run_tests == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    needs: build
+    needs: [build, test_options]
     strategy:
       fail-fast: false
       matrix:
@@ -263,6 +307,9 @@ jobs:
     steps:
       - name: Checkout TypePHP
         uses: actions/checkout@v4
+
+      - name: Configure CI build jobs
+        uses: ./.github/actions/configure-build-jobs
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -368,15 +415,14 @@ jobs:
           path: build/integration-*
 
   phpt:
-    name: PHPT - PHP ${{ matrix.php }} ZTS
-    if: ${{ startsWith(github.ref, 'refs/tags/') || !contains(github.event.head_commit.message || '', '--skip-tests') }}
+    name: PHPT - PHP ${{ matrix.php }} ZTS${{ matrix.sanitize && ' (ASan)' || '' }}
+    if: needs.test_options.outputs.run_tests == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 180
-    needs: build
+    needs: [build, test_options]
     strategy:
       fail-fast: false
-      matrix:
-        php: ["8.4", "8.5"]
+      matrix: ${{ fromJSON(needs.test_options.outputs.phpt_matrix) }}
     env:
       PHPX_HOME: ${{ github.workspace }}/third_party/phpx
       NO_INTERACTION: 1
@@ -386,6 +432,9 @@ jobs:
     steps:
       - name: Checkout TypePHP
         uses: actions/checkout@v4
+
+      - name: Configure CI build jobs
+        uses: ./.github/actions/configure-build-jobs
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -464,12 +513,36 @@ jobs:
           echo "PHP_INI_SCAN_DIR=${php_ini_dir}" >> "${GITHUB_ENV}"
           php --ri phpy
 
+      - name: Build ASan-compatible PHP 8.4 embed runtime
+        if: matrix.sanitize == 'address' && matrix.php == '8.4'
+        shell: bash
+        run: |
+          sudo apt-get install --yes libxml2-dev libssl-dev zlib1g-dev libonig-dev libsqlite3-dev libsodium-dev systemtap-sdt-dev
+          pkg-config --modversion libxml-2.0 openssl zlib libsodium
+          bash .github/scripts/build-asan-php.sh
+
+      - name: Upload ASan runtime build diagnostics
+        if: always() && matrix.sanitize == 'address' && matrix.php == '8.4'
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-runtime-linux-x64-php-${{ matrix.php }}-zts
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            build/asan-php/*.log
+            build/asan-php/*.json
+            build/asan-php/host-configure.txt
+
       - name: Configure native library path
         shell: bash
         run: |
           test -f "${PHPX_HOME}/lib/libphpx.so"
           test -f "${PHP_HOME}/lib/libphp.so"
-          echo "LD_LIBRARY_PATH=${PHPX_HOME}/lib:${PHP_HOME}/lib" >> "${GITHUB_ENV}"
+          library_path="${PHPX_HOME}/lib:${PHP_HOME}/lib"
+          if [[ -n "${TYPEPHP_ASAN_PHP_LIB_DIR:-}" ]]; then
+            library_path="${TYPEPHP_ASAN_PHP_LIB_DIR}:${library_path}"
+          fi
+          echo "LD_LIBRARY_PATH=${library_path}" >> "${GITHUB_ENV}"
 
       - name: Show build environment
         run: |
@@ -477,22 +550,46 @@ jobs:
           php -v
           php --ini
           ldd ./tpc | grep -E 'libphp(x)?[0-9.]*\.so'
+          if [[ -n "${TYPEPHP_ASAN_PHP_LIB_DIR:-}" ]]; then
+            ldd ./tpc | grep -F "${TYPEPHP_ASAN_PHP_LIB_DIR}/libphp.so"
+          fi
           cmake --version
           c++ --version
+
+      - name: Verify ASan reports fail PHPT
+        id: asan_canary
+        if: matrix.sanitize == 'address'
+        shell: bash
+        run: bash .github/scripts/check-phpt-asan.sh
+
+      - name: Upload ASan canary evidence
+        if: always() && matrix.sanitize == 'address' && steps.asan_canary.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-canary-linux-x64-php-${{ matrix.php }}-zts
+          if-no-files-found: error
+          retention-days: 7
+          path: build/asan-canary
 
       - name: Run compiler PHPT suite with bootstrap compiler
         shell: bash
         env:
           TYPEPHP_OBSERVED_BINARY: ./tpc
           TYPEPHP_TPC_METRICS_FILE: ${{ github.workspace }}/build/phpt-metrics/tpc-invocations.tsv
+          TYPEPHP_PHPT_SANITIZE: ${{ matrix.sanitize }}
         run: |
           mkdir -p build/phpt-metrics
+          sanitizer_args=()
+          if [[ -n "${TYPEPHP_PHPT_SANITIZE}" ]]; then
+            sanitizer_args=(--sanitize "${TYPEPHP_PHPT_SANITIZE}")
+          fi
           .github/scripts/observe-command.sh build/phpt-metrics -- \
-            php run-tests.php -q -j8 --compiler .github/scripts/observe-tpc.sh \
+            php run-tests.php -q -j"${BUILD_JOBS}" --compiler .github/scripts/observe-tpc.sh \
+            "${sanitizer_args[@]}" \
             -w build/failed-tests.txt -W build/test-results.txt tests/compiler
 
       - name: Summarize PHPT compiler metrics
-        if: always()
+        if: always() && hashFiles('build/phpt-metrics/tpc-invocations.tsv') != ''
         shell: bash
         run: |
           python3 .github/scripts/summarize-tpc-metrics.py \
@@ -500,10 +597,10 @@ jobs:
             | tee build/phpt-metrics/tpc-invocations-summary.txt
 
       - name: Upload PHPT performance metrics
-        if: always()
+        if: always() && hashFiles('build/phpt-metrics/**') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: phpt-metrics-linux-x64-php-${{ matrix.php }}-zts
+          name: phpt-metrics-linux-x64-php-${{ matrix.php }}-zts${{ matrix.sanitize && '-asan' || '' }}
           if-no-files-found: warn
           retention-days: 14
           path: build/phpt-metrics
@@ -512,8 +609,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
+          # The PHPT matrix selects one mode per PHP version. Always rebuild
+          # release artifacts without sanitizers and with the packaged runtime.
+          export LD_LIBRARY_PATH="${PHPX_HOME}/lib:${PHP_HOME}/lib"
+          if [[ -n "${TYPEPHP_ASAN_PHP_LIB_DIR:-}" ]]; then
+            unset PHPRC TYPEPHP_ASAN_PHP_LIB_DIR
+          fi
           composer install --no-dev --prefer-dist --no-progress --classmap-authoritative
-          php bin/tpc.php project-release.yml --job 2 --no-progress
+          php bin/tpc.php project-release.yml --job "${BUILD_JOBS}" --no-progress
           test -x ./tpc
           ./tpc --version
           export TYPEPHP_PACKAGE_VERSION="${GITHUB_REF_NAME}"
@@ -529,11 +632,11 @@ jobs:
           retention-days: 1
           path: tpc_v*_linux_x64_php${{ matrix.php }}.*-zts.tar.gz
 
-      - name: Upload PHPT failure artifacts
-        if: failure()
+      - name: Upload PHPT diagnostics
+        if: always() && (failure() || matrix.sanitize != '')
         uses: actions/upload-artifact@v4
         with:
-          name: phpt-failures-linux-x64-php-${{ matrix.php }}-zts
+          name: ${{ matrix.sanitize && 'phpt-sanitizer-reports' || 'phpt-failures' }}-linux-x64-php-${{ matrix.php }}-zts${{ matrix.sanitize && '-asan' || '' }}
           if-no-files-found: ignore
           retention-days: 7
           path: |
@@ -545,3 +648,4 @@ jobs:
             tests/compiler/**/*.diff
             tests/compiler/**/*.log
             tests/compiler/**/*.out
+            tests/compiler/**/*.sanitizer-*

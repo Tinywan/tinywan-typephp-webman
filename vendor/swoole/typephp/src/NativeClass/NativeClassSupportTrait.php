@@ -587,8 +587,8 @@ trait NativeClassSupportTrait
         // active iterator. Validate that captured pointer once before rewind,
         // rather than repeating a null check for every protocol method.
         $iterator = $this->materializeNativeObjectReceiver($iteratorExpr, $iteratorClass);
-        $this->context->beforeStmtLines[] = 'php::nativeGcRequireObject('
-            . $iterator . ', "' . addslashes($iteratorClass) . '");';
+        $this->addBeforeStmtLine('php::nativeGcRequireObject('
+            . $iterator . ', "' . addslashes($iteratorClass) . '");');
         $this->markNativeObjectNonNull($iterator);
         $iteratorExpr = new Node\Expr\Variable($iterator, $iteratorExpr->getAttributes());
 
@@ -1379,8 +1379,7 @@ trait NativeClassSupportTrait
 
     protected function addNativeObject(string $name, string $class): void
     {
-        $this->context->nativeObjects[$name] = ltrim($class, '\\');
-        $this->context->objects[$name] = ltrim($class, '\\');
+        $this->context->bindNativeObjectClass($name, $class);
     }
 
     protected function isNativeObjectVar(string $name): bool
@@ -1395,12 +1394,12 @@ trait NativeClassSupportTrait
 
     protected function markNativeObjectNonNull(string $name): void
     {
-        $this->context->nonNullNativeObjects[$name] = true;
+        $this->context->markNativeObjectNonNull($name);
     }
 
     protected function forgetNativeObjectNonNull(string $name): void
     {
-        unset($this->context->nonNullNativeObjects[$name]);
+        $this->context->forgetNativeObjectNonNull($name);
     }
 
     protected function isNativeObjectKnownNonNull(string $name): bool
@@ -1504,14 +1503,10 @@ trait NativeClassSupportTrait
     {
         [$receiver, $beforeStmts, $afterStmts] = $this->parseExprWithCapturedStmts($expr);
         $this->appendCapturedStmtLinesToContext($beforeStmts);
-        $object = $this->genTmpVarName();
-        $this->addLocalVar($object, $this->getNativeObjectPointerType($class));
-        $this->addNativeObject($object, $class);
-        $this->context->beforeStmtLines[] = $object . ' = ' . $receiver . ';';
-        $this->appendCapturedStmtLinesToContext($afterStmts);
         // Keep the temporary in the precise root frame while the complete PHP
         // statement executes, then release that root at statement end.
-        $this->context->afterStmtLines[] = $object . ' = nullptr;';
+        $object = $this->addObjectTmpVar($class);
+        $this->materializeStatementTemporary($object, $receiver, $afterStmts);
         return $object;
     }
 
